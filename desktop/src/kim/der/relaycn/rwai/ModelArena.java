@@ -1,0 +1,180 @@
+package kim.der.relaycn.rwai;
+
+import com.badlogic.gdx.utils.JsonValue;
+import com.corrodinggames.rts.game.i;
+import com.corrodinggames.rts.game.n;
+import com.corrodinggames.rts.game.units.am;
+import com.corrodinggames.rts.game.units.as;
+import com.corrodinggames.rts.game.units.y;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** 在 GL 线程为每个模型生成独立视野，命令经原版控制器进入游戏。 */
+final class ModelArena {
+    private final i engine;
+    private final List<n> seats = new ArrayList<>();
+    private final Map<n, Boolean> suspended = new HashMap<>();
+    private final Map<String, Integer> opponents = new LinkedHashMap<>();
+    private final List<List<Integer>> resources = new ArrayList<>();
+
+    ModelArena(i engine, boolean live) {
+        this.engine = engine;
+        if (engine.bs == null || engine.bs.k < 0) throw new IllegalStateException("需要玩家席位");
+        seats.add(engine.bs);
+        var map = engine.bL;
+        for (Object item : map.A) {
+            var p = (android.graphics.Point) item;
+            resources.add(List.of(p.a * map.n + map.p, p.b * map.o + map.q));
+        }
+        if (live) return;
+        for (n team : n.d()) {
+            if (team == null || !team.w) continue;
+            if (engine.bs.c(team)) opponents.put(String.valueOf(team.k), team.x);
+            else if (team.r == engine.bs.r) {
+                seats.add(team);
+                // PC 1.15 的两条 AI 更新路径都检查 aX。避免模型席位同时收到电脑命令。
+                try {
+                    suspended.put(team, suspend(team, true));
+                } catch (IllegalStateException error) {
+                    release();
+                    throw error;
+                }
+                team.w = false; // 取消原版高难度电脑收入倍率。
+            }
+        }
+    }
+
+    // 原版 a 类和 a 包同名，无法直接引用电脑类型。
+    private static boolean suspend(n team, boolean value) {
+        try {
+            var field = team.getClass().getField("aX");
+            boolean previous = field.getBoolean(team);
+            field.setBoolean(team, value);
+            return previous;
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("无法切换电脑控制", error);
+        }
+    }
+
+    void release() {
+        suspended.forEach((team, previous) -> {
+            team.w = true;
+            suspend(team, previous);
+        });
+    }
+
+    private static boolean active(am unit) {
+        return !unit.ej && !unit.bV && unit.cN == null && unit.bX != null && !unit.t();
+    }
+
+    Map<String, Object> snapshot(String outcome, int accepted) {
+        var players = new ArrayList<Map<String, Object>>();
+        for (n team : seats) {
+            var units = new ArrayList<Map<String, Object>>();
+            for (Object item : am.bE) {
+                am unit = (am) item;
+                if (!active(unit) || !unit.d(team)) continue;
+                boolean own = unit.bX == team;
+                var data = new LinkedHashMap<String, Object>();
+                data.put("id", unit.eh);
+                data.put("side", own ? "own" : team.c(unit.bX) ? "enemy" : "other");
+                data.put("type", unit.r().i());
+                data.put("x", unit.eo);
+                data.put("y", unit.ep);
+                data.put("hp", unit.cu);
+                data.put("progress", unit.cm);
+                data.put("building", unit.bI());
+                data.put("combat", unit.l() && !unit.bI());
+                if (own && unit instanceof y actor) {
+                    data.put("busy", actor.ar() != null);
+                    if (unit.cm >= 1 && (unit.bI() || unit.ak())) {
+                        var options = new LinkedHashMap<String, Integer>();
+                        int queued = 0;
+                        for (Object entry : unit.N()) {
+                            var action = actionType(unit::e, entry);
+                            if (!action.r(unit) || !action.b(unit)) continue;
+                            if (action.i() == null && action.B().a() <= 0) continue;
+                            queued += Math.max(0, action.b(unit, true));
+                            String key = actionKey(action.i(), action.z().a());
+                            if (action.a(unit, true)) options.put(key, action.B().a());
+                        }
+                        data.put("options", options);
+                        data.put("queued", queued);
+                    }
+                }
+                units.add(data);
+            }
+            players.add(Map.of("team", team.k, "credits", team.o, "units", units));
+        }
+        return Map.of("tick", engine.bx, "outcome", outcome, "accepted", accepted, "players", players,
+                "opponents", opponents, "width", engine.bL.i(), "height", engine.bL.j(), "resources", resources);
+    }
+
+    // 混淆包名与类名冲突，按 UnitSnapshot 的方式推断动作类型。
+    @SuppressWarnings("unchecked")
+    private static <T> T actionType(java.util.function.Function<as, T> signature, Object entry) {
+        return (T) entry;
+    }
+
+    private static String actionKey(as type, String id) {
+        return type == null ? "upgrade:" + id : type.i();
+    }
+
+    int issue(JsonValue orders) {
+        if (engine.bs != seats.get(0)) throw new IllegalStateException("玩家席位已失效");
+        if (!orders.isArray() || orders.size > 512) throw new IllegalArgumentException("命令数组最多 512 项");
+        if (orders.size == 0) return 0;
+        var actors = new HashMap<Long, y>();
+        for (Object item : am.bE) {
+            if (item instanceof y actor && active(actor) && seats.contains(actor.bX) && actor.cm >= 1) {
+                actors.put(actor.eh, actor);
+            }
+        }
+        // 先完整校验，再提交。实时局下令前已阵亡或失去所有权的单位直接跳过。
+        var commands = new ArrayList<Runnable>();
+        for (JsonValue order : orders) {
+            y actor = actors.remove(order.getLong("unit"));
+            if (actor == null || actor.bX.k != order.getInt("team")) continue;
+            String kind = order.getString("kind");
+            float x = order.getFloat("x", 0), y = order.getFloat("y", 0);
+            if (!(x >= 0 && x < engine.bL.i() && y >= 0 && y < engine.bL.j())) {
+                throw new IllegalArgumentException("世界坐标越界");
+            }
+            if (!kind.equals("produce") && (!order.has("x") || !order.has("y"))) {
+                throw new IllegalArgumentException("需要提供目标坐标");
+            }
+            switch (kind) {
+                case "attack", "move" -> commands.add(() -> {
+                    var command = engine.cf.a(actor.bX);
+                    command.a(actor);
+                    if (kind.equals("attack")) command.b(x, y);
+                    else command.a(x, y);
+                });
+                case "produce", "build" -> {
+                    String type = order.getString("type");
+                    for (Object entry : actor.N()) {
+                        var action = actionType(actor::e, entry);
+                        String key = actionKey(action.i(), action.z().a());
+                        if (!type.equals(key) || !action.r(actor)
+                                || !action.b(actor) || !action.a(actor, true)) continue;
+                        if (kind.equals("build") && (action.i() == null || !actor.ak())) continue;
+                        if (kind.equals("produce") && !actor.bI()) continue;
+                        commands.add(() -> {
+                            var command = engine.cf.a(actor.bX);
+                            command.a(actor);
+                            if (kind.equals("build")) command.a(x, y, action.i(), 1);
+                            else command.a(action.z());
+                        });
+                        break;
+                    }
+                }
+                default -> throw new IllegalArgumentException("模型命令类型无效");
+            }
+        }
+        commands.forEach(Runnable::run);
+        return commands.size();
+    }
+}

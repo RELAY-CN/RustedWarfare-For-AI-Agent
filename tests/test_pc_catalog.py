@@ -102,3 +102,34 @@ async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
         assert Path(exported["video"]).stat().st_size > 0
         assert end["digest"] == (await call("rw_import", run_id=exported["run_id"]))["digest"]
         assert (await call("rw_release"))["released"]
+
+@pytest.mark.skipif(os.getenv("RW_TEST_PC") != "1", reason="需要独立 PC 游戏宿主")
+@pytest.mark.asyncio
+async def test_pc_model_seats(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "rw_ai_mcp.server"], cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root / "src"), "RW_AGENT_RUNS": str(tmp_path)},
+    )
+    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        scenario = "SKIRMISH:maps/skirmish/[z;p10]Crossing Large (10p).tmx"
+        for allies in (4, 0):
+            opened = await client.call_tool("rw_start", dict(scenario_id=scenario, difficulty=3,
+                                                              ai_count=9, allied_ai_count=allies))
+            assert not opened.isError, opened.content
+            initial = await client.call_tool("map-model-act", {"orders": []})
+            assert not initial.isError, initial.content
+            state = initial.structuredContent or json.loads(initial.content[0].text)
+            assert allies + 1 == len(state["players"])
+            assert [3] * (9 - allies) == list(state["opponents"].values())
+            orders = []
+            for player in state["players"]:
+                base = next(u for u in player["units"] if u["side"] == "own" and u["type"] == "commandCenter")
+                orders.append(dict(unit=base["id"], team=player["team"], kind="produce", type="builder"))
+            reply = await client.call_tool("map-model-act", dict(orders=orders, ticks=600))
+            assert not reply.isError, reply.content
+            result = reply.structuredContent or json.loads(reply.content[0].text)
+            assert len(orders) == result["accepted"]
+            assert 600 == result["tick"]
+            assert (await client.call_tool("rw_advance")).isError

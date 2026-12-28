@@ -1,6 +1,6 @@
 # Rusted Warfare AI MCP
 
-让支持图片输入和 MCP stdio 的模型操作 PC 1.15 本地对局。游戏在工具调用之间暂停，模型通过截图和玩家可见的单位数据决策。顶部显示模拟 tick、操作目的、按键或鼠标坐标、本地时间、UTC 偏移及时区。画面和视频均包含这层提示。
+让支持图片输入和 MCP stdio 的模型操作 PC 1.15 单机与多人对局。单机在工具调用之间暂停，联网持续运行，模型通过截图和玩家可见的单位数据决策。顶部显示模拟 tick、操作目的、按键或鼠标坐标、本地时间、UTC 偏移及时区。画面和视频均包含这层提示。
 
 ## 接入
 
@@ -43,6 +43,14 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 }
 ```
 
+## 模型对局与多人联机
+
+构建游戏包时使用包含 `91ffd7f` 的 Framework API，以支持九名电脑。地图必须有足够的出生点。单机 `rw_start` 后在 tick 0 调 `map-model-act`，首次传 `orders=[]`、`ticks=0` 即接管本方所有席位并结束时间线记录。之后每次最多提交 512 条指令，可同时推进 0–600 tick。5v5 用 `ai_count=9, allied_ai_count=4, teamed_up=true`，单模型对九名电脑用 `9, 0, true`。
+
+联网可在窗口加入游戏，也可以调用 `map-model-room`。房主用 `action=host` 创建非公开房间，其他客户端用 `action=join` 并提供 `address`，双方可传玩家名 `name` 和相同房间口令。用 `action=status` 查询阶段与人数，房主用 `action=start` 开局。每个客户端需要独立游戏目录和 MCP 端口。
+
+进入 PLAYING 后调用 `rw_live_join`。`rw_observe`、`rw_units` 和 `rw_act` 随游戏实时运行。模型可用 `map-model-act` 控制本机席位，联网 `ticks` 必须为 0，禁止暂停、步进、回退和回放。`rw_release` 归还输入控制。每条模型命令填写 `team`、`unit` 和 `kind`。`build`、`produce` 的 `type` 取自本单位 `options`，`build`、`move`、`attack` 使用世界坐标 `x,y`。返回值 `accepted` 统计进入原生命令队列的数量，实际建造结果由后续视野快照确认。
+
 ## 给模型的目标
 
 在支持项目技能的 Codex 中打开本仓，连接上述 MCP，使用 [rw-player 示例 Skill](.agents/skills/rw-player/SKILL.md)。例如：
@@ -59,7 +67,7 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 
 | 工具 | 用法 |
 | --- | --- |
-| `rw_maps` / `rw_start` | 选地图 `scenario_id` 与 `difficulty`（-2 到 3，默认 0）。遭遇战配置一名本地电脑。开局替换内存时间线，请先导出要保留的记录。 |
+| `rw_maps` / `rw_start` | 选地图 `scenario_id` 与 `difficulty`（-2 到 3，默认 0）。遭遇战 `ai_count` 为 1–9，含 `allied_ai_count` 名盟友（0–4），默认一名敌方电脑。开局替换内存时间线，请先导出要保留的记录。 |
 | `rw_catalog` | 开局前后查已加载的全部单位类型。`query` 按类型 ID 或当前语言名称做子串匹配，忽略大小写。`against` 填精确的目标 `type`。 |
 | `rw_observe` | 获取当前 PNG 和一次性 `frame_id`。坐标从图片左上角起算。 |
 | `rw_units` | 读取资金、波次、生命、护盾、建造进度、移动、射程、攻击目标和己方命令。`scope` 可选 `visible`、`own`、`enemy`、`selected`，受玩家视野限制。用 `offset` 和 `limit`（最多 100）翻页。先观察才能取得画面内单位的 `screen`。选中己方单位后查 `selected` 的 `actions`，读取说明、价格、可用性和队列。 |

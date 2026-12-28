@@ -28,6 +28,7 @@ INSTRUCTIONS = """
 左键选择，连续双击可选同类。右键移动或攻击，左键点小地图切换视野。用单位的 order、queued、progress 和资金变化核实命令。游戏在工具之间保持暂停。用 rw_advance 推进生产和战斗，紧急情况多观察，安全时可一次推进较多 tick。
 优先保护初始单位，发展经济和生产，根据地图目标守住波次或击败对方。用 rw_seek 回退试另一条路线。
 每秒 60 tick，每次推进 1 到 600 tick。无尽生存用 rw_units 的 wave 和基地血量判断是否达成目标。以工具回报的 outcome 判断胜负。胜利后导出指令、原版回放和视频。联网对局不提供帧控制。
+联网游玩时先在游戏内加入正在进行的房间，再调用 rw_live_join 接管输入。联网游戏持续按原速度运行，使用 rw_observe、rw_units 和 rw_act 操作，单位可能在两次工具调用之间移动。
 """.strip()
 
 MAX_IMPORT_BYTES = 64 * 1024 * 1024
@@ -46,6 +47,8 @@ class Session:
         self.synced = False
         self.replay_data: bytes | None = None
         self.observation: tuple[str, tuple[int, int]] | None = None
+        self.multiplayer = False
+        self.live_dimensions: tuple[int, int] | None = None
 
     def saved(self) -> Timeline:
         """失去控制时仍可导出和恢复已确认的记录。"""
@@ -55,6 +58,8 @@ class Session:
 
     def current(self, require_live: bool = True) -> Timeline:
         """调用实机前确认当前租约有已知状态。"""
+        if self.multiplayer:
+            raise HostError("联网对局使用 rw_observe、rw_units 和 rw_act，不支持时间线帧控制。")
         timeline = self.saved()
         if require_live and not self.live:
             raise HostError("当前处于只读原版回放，请用 rw_seek 恢复输入控制。")
@@ -67,10 +72,18 @@ class Session:
         self.synced = False
         self.observation = None
 
-    async def start(self, scenario_id: str, difficulty: int) -> Timeline:
+    async def start(
+        self, scenario_id: str, difficulty: int, ai_count: int = 1,
+        allied_ai_count: int = 0, teamed_up: bool = True,
+    ) -> Timeline:
         """取得已暂停的 tick 0 对局。"""
         self.invalidate()
-        initial = Start.model_validate(await self.host.call("start", scenario_id=scenario_id, difficulty=difficulty))
+        self.multiplayer = False
+        self.live_dimensions = None
+        initial = Start.model_validate(await self.host.call(
+            "start", scenario_id=scenario_id, difficulty=difficulty, ai_count=ai_count,
+            allied_ai_count=allied_ai_count, teamed_up=teamed_up,
+        ))
         self.recording = True
         self.live = True
         self.replay_data = None
@@ -80,6 +93,23 @@ class Session:
         )
         self.synced = True
         return self.timeline
+
+    async def join_live(self) -> dict:
+        """接管游戏内已经开始的联网对局，不暂停或推进模拟帧。"""
+        reply = await self.host.call("joinLive")
+        if reply.get("mode") != "multiplayer" or any(
+            type(reply.get(key)) is not int or reply[key] < 1 for key in ("width", "height")
+        ):
+            raise HostError("游戏宿主返回了无效的联网会话。")
+        self.timeline = None
+        self.recording = False
+        self.live = False
+        self.synced = False
+        self.replay_data = None
+        self.observation = None
+        self.live_dimensions = (reply["width"], reply["height"])
+        self.multiplayer = True
+        return reply
 
     async def step(
         self, previous: State, ticks: int, inputs: list[GameInput], intent: str,
@@ -138,6 +168,8 @@ class Session:
         else:
             initial = Start.model_validate(await self.host.call(
                 "start", scenario_id=timeline.scenario_id, difficulty=timeline.difficulty,
+                ai_count=timeline.start.ai_count, allied_ai_count=timeline.start.allied_ai_count,
+                teamed_up=timeline.start.teamed_up,
             ))
             if initial != timeline.start:
                 raise HostError("开局状态与指令清单不一致。请核对游戏、地图、难度及逻辑分辨率。")
@@ -191,6 +223,9 @@ def location(timeline: Timeline) -> dict:
         "branch_ends": {name: timeline.tip(name) for name in timeline.branches},
         "scenario_id": timeline.scenario_id,
         "tick_rate": timeline.start.tick_rate,
+        "ai_count": timeline.start.ai_count,
+        "allied_ai_count": timeline.start.allied_ai_count,
+        "teamed_up": timeline.start.teamed_up,
     }
 
 
@@ -217,15 +252,68 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
             return await connection.call("maps")
 
     @mcp.tool()
-    async def rw_start(scenario_id: View, difficulty: Annotated[int, Field(ge=-2, le=3)] = 0) -> dict:
-        """按 rw_maps 返回的 ID 开始暂停的本地单人对局，会替换内存中的时间线。"""
+    async def rw_start(
+        scenario_id: View, difficulty: Annotated[int, Field(ge=-2, le=3)] = 0,
+        ai_count: Annotated[int, Field(ge=1, le=9)] = 1,
+        allied_ai_count: Annotated[int, Field(ge=0, le=4)] = 0, teamed_up: bool = True,
+    ) -> dict:
+        """按地图出生点开始本地遭遇战，最多配置 9 个 AI 和 4 个玩家盟友。"""
         async with lock:
-            return location(await session.start(scenario_id, difficulty))
+            if session.multiplayer:
+                raise HostError("请先调用 rw_release，再开始新的本地对局。")
+            return location(await session.start(scenario_id, difficulty, ai_count, allied_ai_count, teamed_up))
+
+    @mcp.tool(name="map-model-room")
+    async def model_room(action: Literal["host", "join", "start", "status"],
+                         name: Annotated[str, Field(min_length=1, max_length=32)] = "Model",
+                         address: str = "", password: str = "") -> dict:
+        """创建非公开原版房间、通过地址加入、开始比赛或查看房间状态。开局后调用 rw_live_join。"""
+        async with lock:
+            if action == "join" and not address.strip():
+                raise ValueError("加入房间需要地址")
+            return await connection.call("map-model-room", action=action, name=name, address=address, password=password)
+
+    @mcp.tool(name="map-model-act")
+    async def model_act(orders: Annotated[list[dict], Field(max_length=512)],
+                        ticks: Annotated[int, Field(ge=0, le=600)] = 0) -> dict:
+        """单机从 rw_start 的第零帧接管同队席位，联网只控制自己且 ticks 必须为零。空数组读取观测。每条命令包含 team、unit、kind（produce/build/attack/move），生产建造填 type，除生产外填世界坐标 x、y。"""
+        async with lock:
+            if session.multiplayer and ticks:
+                raise HostError("联网对局不能控制帧。")
+            if not session.multiplayer and session.timeline is not None:
+                if session.current().cursor.tick or ticks or orders:
+                    raise HostError("请在单机开局使用空 orders 和 ticks=0 接管模型。")
+            reply = await connection.call("map-model-act", orders=orders, ticks=ticks)
+            session.observation = None
+            if not session.multiplayer:
+                session.timeline = None
+                session.invalidate()
+            return reply
+
+    @mcp.tool()
+    async def rw_live_join() -> dict:
+        """接管游戏窗口中已开始的联网对局，保持游戏实时运行。"""
+        async with lock:
+            return await session.join_live()
 
     @mcp.tool(structured_output=False)
     async def rw_observe() -> list[TextContent | ImageContent]:
         """返回玩家实际可见的 PNG 和用于本次像素操作的 frame_id。"""
         async with lock:
+            if session.multiplayer:
+                session.observation = None
+                reply = await connection.call("capture")
+                frame = open_frame(reply["png"])
+                data = model_png(frame)
+                frame_id = uuid4().hex
+                session.observation = frame_id, frame.size
+                return [
+                    TextContent(type="text", text=(
+                        f"multiplayer · tick {reply['tick']} · playing · "
+                        f"{frame.width}×{frame.height} 左上角原点 · frame_id={frame_id}"
+                    )),
+                    ImageContent(type="image", mimeType="image/png", data=base64.b64encode(data).decode("ascii")),
+                ]
             timeline = session.current(require_live=False)
             try:
                 frame = await session.frame(timeline.start, timeline.cursor)
@@ -260,21 +348,26 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
         offset: Annotated[int, Field(ge=0, le=2147483647)] = 0,
         limit: Annotated[int, Field(ge=1, le=100)] = 30,
     ) -> dict:
-        """读取同一 tick 的可见单位、资金和特性。selected 附己方动作。观察后 screen 与 PNG 同坐标。"""
+        """读取可见单位、资金和特性。selected 附己方动作，联网数据按实时 tick 返回。"""
         async with lock:
-            timeline = session.current(require_live=False)
-            reply = await connection.call("units", scope=scope, offset=offset, limit=limit)
-            if reply["tick"] != timeline.cursor.tick:
-                session.invalidate()
-                raise HostError("单位快照与时间线 tick 不一致，请用 rw_seek 恢复。")
+            if session.multiplayer:
+                logical_size = session.live_dimensions
+                reply = await connection.call("units", scope=scope, offset=offset, limit=limit)
+            else:
+                timeline = session.current(require_live=False)
+                logical_size = (timeline.start.width, timeline.start.height)
+                reply = await connection.call("units", scope=scope, offset=offset, limit=limit)
+                if reply["tick"] != timeline.cursor.tick:
+                    session.invalidate()
+                    raise HostError("单位快照与时间线 tick 不一致，请用 rw_seek 恢复。")
             # 只在有对应画面时给出可点击的像素，避免混用逻辑分辨率和缩略图。
             for unit in reply["units"]:
                 point = unit.pop("screen", None)
-                if point is not None and session.observation is not None:
+                if point is not None and session.observation is not None and logical_size is not None:
                     width, height = session.observation[1]
                     unit["screen"] = {
-                        "x": point["x"] * width // timeline.start.width,
-                        "y": point["y"] * height // timeline.start.height,
+                        "x": point["x"] * width // logical_size[0],
+                        "y": point["y"] * height // logical_size[1],
                     }
             return reply
 
@@ -283,8 +376,21 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
         frame_id: RunId, actions: Annotated[list[Action], Field(min_length=1, max_length=16)],
         intent: Annotated[str, Field(min_length=1, max_length=400)], ctx: Context,
     ) -> dict:
-        """以最新图像坐标执行点击、拖动、按键或滚轮，逐步记录输入和操作目的。"""
+        """以最新图像坐标执行点击、拖动、按键或滚轮。联网操作不会暂停或快进游戏。"""
         async with lock:
+            if session.multiplayer:
+                observation = session.observation
+                if observation is None or observation[0] != frame_id:
+                    raise ValueError("画面已过期，请重新调用 rw_observe 并使用返回的 frame_id。")
+                assert session.live_dimensions is not None
+                batches = input_batches(actions, observation[1], session.live_dimensions)
+                session.observation = None
+                # 每批由 GL 线程在自然渲染循环中处理，按下与松开分帧送达。
+                applied = 0
+                for batch in batches:
+                    reply = await connection.call("liveAct", inputs=[event.model_dump() for event in batch], intent=intent)
+                    applied += reply["applied_events"]
+                return {**reply, "applied_events": applied}
             timeline = session.current()
             observation = session.observation
             if observation is None or observation[0] != frame_id:
@@ -322,6 +428,8 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
     async def rw_seek(tick: Annotated[int, Field(ge=0)], ctx: Context, branch: str | None = None) -> dict:
         """重演到已记录的 tick，默认使用当前分支。在旧位置操作会创建新分支。"""
         async with lock:
+            if session.multiplayer:
+                raise HostError("联网对局不能暂停或回退。")
             timeline = session.saved()
             return location(await session.restore(timeline, timeline.branch if branch is None else branch, tick, ctx=ctx))
 
@@ -332,6 +440,8 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
     ) -> dict:
         """保存全部分支的指令清单，并可将当前分支重演为原版 .replay 和静音 MP4。"""
         async with lock:
+            if session.multiplayer:
+                raise HostError("联网对局不能导出单机时间线。")
             timeline = session.saved()
             run_id = uuid4().hex
             directory = runs / run_id
@@ -384,6 +494,8 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
     async def rw_import(run_id: RunId, ctx: Context) -> dict:
         """从输出目录中的 run_id/instructions.json 复刻指令，核对当前分支到游标为止的检查点。"""
         async with lock:
+            if session.multiplayer:
+                raise HostError("请先离开当前联网控制会话，再载入单机时间线。")
             path = (runs / run_id / "instructions.json").resolve()
             if path.parent != runs / run_id:
                 raise ValueError("指令清单必须位于指定的输出目录。")
@@ -400,6 +512,8 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
         async with lock:
             session.invalidate()
             await connection.close()
+            session.multiplayer = False
+            session.live_dimensions = None
             return {"released": True}
 
     @mcp.prompt()

@@ -26,7 +26,17 @@ class Start(InputModel):
     width: Dimension
     height: Dimension
     tick_rate: Annotated[int, Field(ge=1, le=240)]
+    ai_count: Annotated[int, Field(ge=1, le=9)] = 1
+    allied_ai_count: Annotated[int, Field(ge=0, le=4)] = 0
+    teamed_up: bool = True
     state: State
+
+    @model_validator(mode="after")
+    def check_skirmish_options(self) -> "Start":
+        """确保遭遇战人数和队伍配置可被后续重演。"""
+        if self.allied_ai_count > self.ai_count or not self.teamed_up and self.allied_ai_count:
+            raise ValueError("AI 盟友数量或队伍模式无效")
+        return self
 
 
 class ComputerOrder(InputModel):

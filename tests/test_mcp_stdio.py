@@ -14,6 +14,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from PIL import Image
 
+from rw_ai_mcp.timeline import Start
+
 
 TOKEN = "test-token-for-rw-ai-mcp-stdio-suite"
 REPLAY_BYTES = b"test-host-replay-payload"
@@ -30,6 +32,8 @@ class FakeGameHost:
         self.methods: list[str] = []
         self.replaying = False
         self.diverge = False
+        self.start_params: dict | None = None
+        self.multiplayer = False
         self.png = self._png()
 
     @staticmethod
@@ -67,23 +71,45 @@ class FakeGameHost:
         self.methods.append(method)
         params = request["params"]
         if method == "maps":
-            return [{"id": "CHALLENGE:maps/survival/test.tmx", "title": "Local Survival", "mode": "survival"}]
+            return [
+                {"id": "CHALLENGE:maps/survival/test.tmx", "title": "Local Survival", "mode": "survival"},
+                {"id": "SKIRMISH:maps/skirmish/ten-player.tmx", "title": "Ten Player", "mode": "skirmish"},
+            ]
         if method == "catalog":
             if params["against"] == "unknown":
                 raise ValueError("未知目标类型")
             return {"request": params, "units": [{"type": "gunShip", "max_shield": 0,
                                                   "matchup": {"can_target": True, "can_be_targeted": False}}]}
         if method == "start":
+            self.start_params = params
             self.tick = 0
             self.replaying = False
+            self.multiplayer = False
             self.events = []
             return {
                 "anchor": "local-survival-v1",
                 "width": 128,
                 "height": 96,
                 "tick_rate": 60,
+                "ai_count": params.get("ai_count", 1),
+                "allied_ai_count": params.get("allied_ai_count", 0),
+                "teamed_up": params.get("teamed_up", True),
                 "state": self.state(),
             }
+        if method == "map-model-room":
+            return {"phase": "MENU", "players": 0, "map": ""}
+        if method == "map-model-act":
+            self.tick += params["ticks"]
+            return {"tick": self.tick, "accepted": len(params["orders"])}
+        if method == "joinLive":
+            self.multiplayer = True
+            return {"mode": "multiplayer", "tick": self.tick, "width": 128, "height": 96, "outcome": "playing"}
+        if method == "liveAct":
+            if not self.multiplayer:
+                raise ValueError("not in multiplayer")
+            self.received_inputs.extend(params["inputs"])
+            return {"mode": "multiplayer", "tick": self.tick, "outcome": "playing",
+                    "applied_events": len(params["inputs"])}
         if method == "step":
             ticks = params["ticks"]
             if not 1 <= ticks <= 600:
@@ -139,6 +165,18 @@ def text_content(result) -> str:
     return "\n".join(item.text for item in result.content if hasattr(item, "text"))
 
 
+def test_start_defaults_support_timelines_without_team_fields() -> None:
+    start = Start.model_validate({
+        "anchor": "legacy-run",
+        "width": 128,
+        "height": 96,
+        "tick_rate": 60,
+        "state": {"tick": 0, "digest": "0000", "outcome": "playing"},
+    })
+
+    assert (start.ai_count, start.allied_ai_count, start.teamed_up) == (1, 0, True)
+
+
 @pytest.mark.asyncio
 async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -> None:
     host = FakeGameHost()
@@ -165,7 +203,7 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 await client.initialize()
                 tools = await client.list_tools()
                 names = {tool.name for tool in tools.tools}
-                assert {"rw_maps", "rw_start", "rw_observe", "rw_catalog", "rw_units", "rw_act", "rw_advance", "rw_seek", "rw_export", "rw_import", "rw_release"} <= names
+                assert {"rw_maps", "rw_start", "rw_live_join", "rw_observe", "rw_catalog", "rw_units", "rw_act", "rw_advance", "rw_seek", "rw_export", "rw_import", "rw_release"} <= names
 
                 prompt = await client.get_prompt("rw_player", {"objective": "保护基地"})
                 assert "rw_units" in prompt.messages[0].content.text
@@ -179,11 +217,30 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                     assert (await client.call_tool("rw_catalog", invalid)).isError
                 assert (await client.call_tool("rw_units")).isError
                 maps = await client.call_tool("rw_maps")
-                assert structured(maps) == [{
-                    "id": "CHALLENGE:maps/survival/test.tmx",
-                    "title": "Local Survival",
-                    "mode": "survival",
-                }]
+                assert structured(maps) == [
+                    {"id": "CHALLENGE:maps/survival/test.tmx", "title": "Local Survival", "mode": "survival"},
+                    {"id": "SKIRMISH:maps/skirmish/ten-player.tmx", "title": "Ten Player", "mode": "skirmish"},
+                ]
+                room = structured(await client.call_tool("map-model-room", {"action": "status"}))
+                assert "MENU" == room["phase"]
+                large_teams = structured(await client.call_tool("rw_start", {
+                    "scenario_id": "SKIRMISH:maps/skirmish/ten-player.tmx",
+                    "difficulty": 3,
+                    "ai_count": 9,
+                    "allied_ai_count": 4,
+                }))
+                assert host.start_params == {
+                    "scenario_id": "SKIRMISH:maps/skirmish/ten-player.tmx",
+                    "difficulty": 3,
+                    "ai_count": 9,
+                    "allied_ai_count": 4,
+                    "teamed_up": True,
+                }
+                assert (large_teams["ai_count"], large_teams["allied_ai_count"]) == (9, 4)
+                assert (await client.call_tool("map-model-act", {"orders": [], "ticks": 1})).isError
+                assert 0 == structured(await client.call_tool("map-model-act", {"orders": []}))["tick"]
+                assert 300 == structured(await client.call_tool("map-model-act", {"orders": [], "ticks": 300}))["tick"]
+                assert (await client.call_tool("rw_advance")).isError
                 started = structured(await client.call_tool("rw_start", {"scenario_id": "CHALLENGE:maps/survival/test.tmx"}))
                 assert started["tick"] == 0
 
@@ -290,6 +347,23 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 host.units_offset = 1
                 assert (await client.call_tool("rw_units")).isError
                 assert (await client.call_tool("rw_advance")).isError
+                host.units_offset = 0
+                host.methods.clear()
+                live = structured(await client.call_tool("rw_live_join"))
+                assert (live["mode"], live["tick"]) == ("multiplayer", 5)
+                observation = await client.call_tool("rw_observe")
+                frame_id = re.search(r"frame_id=([0-9a-f]{32})", text_content(observation)).group(1)
+                multiplayer_units = structured(await client.call_tool("rw_units", {"scope": "own"}))
+                assert multiplayer_units["units"][0]["screen"] == {"x": 16, "y": 24}
+                assert (await client.call_tool("rw_advance", {"ticks": 10})).isError
+                assert (await client.call_tool("map-model-act", {"orders": [], "ticks": 1})).isError
+                live_action = structured(await client.call_tool("rw_act", {
+                    "frame_id": frame_id,
+                    "actions": [{"kind": "click", "at": {"x": 16, "y": 24}}],
+                    "intent": "发送联网操作且保持实时推进",
+                }))
+                assert (live_action["mode"], live_action["tick"], live_action["applied_events"]) == ("multiplayer", 5, 2)
+                assert ["joinLive", "capture", "units", "liveAct", "liveAct"] == host.methods
                 release = structured(await client.call_tool("rw_release"))
                 assert release == {"released": True}
     finally:

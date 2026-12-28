@@ -38,6 +38,7 @@ import java.util.concurrent.Future;
 
 /** 只有 GL 线程访问引擎和玩家输入。时间线和分支归 MCP 管理。 */
 final class DesktopSession {
+    private static final int MAX_LIVE_EVENTS = 144;
     private final GameClient client;
     private final GameContent content;
     private final FrameCapture capture;
@@ -46,6 +47,8 @@ final class DesktopSession {
     private final Set<Integer> buttons = new HashSet<>();
     private final i engine = (i) l.B();
     private InputProcessor player;
+    private boolean multiplayer;
+    private ModelArena arena;
     private com.corrodinggames.rts.gameFramework.c originalController;
     private ComputerOrders computer;
     private int playerTeam;
@@ -53,6 +56,7 @@ final class DesktopSession {
     private int recordedEnd;
     private java.lang.reflect.Field replayMismatches;
     private Future<CapturedFrame> frame;
+    private PendingCapture pendingCapture;
     private float previousDelta;
     private float previousSpeed;
     private int x, y;
@@ -73,11 +77,17 @@ final class DesktopSession {
     boolean controlled() { return player != null; }
 
     void render() {
-        if (controlled() && (engine.bX.B || !engine.bG || engine.bH)) release();
-        if (!controlled()) draw.run();
+        if (controlled() && (multiplayer != engine.bX.B || !engine.bG || engine.bH)) {
+            release();
+        }
+        if (!controlled() || multiplayer) draw.run();
         else if (lastDrawSecond != System.currentTimeMillis() / 1000) {
             // 停表时只刷新墙钟，仍要验证原生暂停没有消费模拟步。
             drawFrame(engine.bx);
+        }
+        if (pendingCapture != null && pendingCapture.frame().isDone()) {
+            pendingCapture.tick().complete(engine.bx);
+            pendingCapture = null;
         }
     }
 
@@ -96,16 +106,57 @@ final class DesktopSession {
                 result.complete(UnitSnapshot.catalog(params));
                 return;
             }
-            if (engine.bX.B) throw new IllegalStateException("仅支持本地对局");
             if (method.equals("start")) {
-                start(params.getString("scenario_id"), params.getInt("difficulty"), result);
+                if (multiplayer || engine.bX.B) throw new IllegalStateException("不能通过 rw_start 重置联网对局");
+                start(params.getString("scenario_id"), params.getInt("difficulty"), params.getInt("ai_count", 1),
+                        params.getInt("allied_ai_count", 0), params.getBoolean("teamed_up", true), result);
                 return;
             }
-            if (!controlled()) throw new IllegalStateException("请先开始本地对局");
+            if (method.equals("map-model-room")) {
+                room(params, result);
+                return;
+            }
+            if (method.equals("joinLive")) {
+                joinLive(result);
+                return;
+            }
+            if (!controlled() || !engine.bG || engine.bH || multiplayer != engine.bX.B) {
+                throw new IllegalStateException("当前对局控制已失效");
+            }
+            if (multiplayer && (engine.bs == null || engine.bs.k != playerTeam || engine.bs.r < 0)) {
+                throw new IllegalStateException("联网席位已改变，请释放控制并重新接管");
+            }
+            if (multiplayer && !Set.of("units", "capture", "liveAct", "map-model-act").contains(method)) {
+                throw new IllegalStateException("联网对局仅允许实时观测和输入");
+            }
+            if (method.equals("map-model-act")) {
+                int ticks = params.getInt("ticks", 0);
+                if (ticks < 0 || ticks > 600 || multiplayer && ticks != 0) {
+                    throw new IllegalArgumentException("仅单机训练允许推进 0 到 600 步");
+                }
+                if (arena == null) {
+                    if (!multiplayer && (engine.bx != 0 || engine.cb.j() || ticks != 0 || params.require("orders").size != 0)) {
+                        throw new IllegalStateException("请从单机开局接管模型");
+                    }
+                    if (!params.require("orders").isArray()) throw new IllegalArgumentException("需要命令数组");
+                    arena = new ModelArena(engine, multiplayer);
+                }
+                int accepted = arena.issue(params.require("orders"));
+                if (ticks > 0) {
+                    var advance = new JsonValue(JsonValue.ValueType.object);
+                    advance.addChild("ticks", new JsonValue((long) ticks));
+                    advance.addChild("inputs", new JsonValue(JsonValue.ValueType.array));
+                    step(advance, result);
+                }
+                result.complete(arena.snapshot(outcome(), accepted));
+                return;
+            }
+            if (arena != null && !multiplayer) throw new IllegalStateException("模型对局需使用 map-model-act");
             switch (method) {
                 case "step" -> result.complete(step(params, result));
+                case "liveAct" -> result.complete(liveAct(params));
                 case "units" -> result.complete(UnitSnapshot.read(engine, params));
-                case "capture" -> result.complete(new Screen(engine.bx, frame));
+                case "capture" -> result.complete(captureScreen());
                 case "finishReplay" -> result.complete(finishReplay());
                 case "playRecording" -> result.complete(playRecording());
                 default -> throw new IllegalArgumentException("未知操作 " + method);
@@ -115,13 +166,66 @@ final class DesktopSession {
         }
     }
 
-    private void start(String id, int difficulty, CompletableFuture<Object> result) {
+    private void room(JsonValue params, CompletableFuture<Object> result) {
+        var snapshot = client.snapshot();
+        String action = params.getString("action");
+        if (action.equals("status")) {
+            var room = snapshot.getRoom();
+            result.complete(Map.of("phase", snapshot.getPhase().name(),
+                    "players", room == null ? 0 : room.getPlayers().size(),
+                    "map", room == null ? "" : room.getOptions().getMapId()));
+            return;
+        }
+        if (controlled()) throw new IllegalStateException("请先释放控制会话");
+        String name = params.getString("name", "Model");
+        String secret = params.getString("password", "");
+        GameCommand command = switch (action) {
+            case "host" -> new GameCommand.HostRoom(name, secret, false, false);
+            case "join" -> new GameCommand.JoinServer(params.getString("address"), name, secret);
+            case "start" -> GameCommand.StartGame.INSTANCE;
+            default -> throw new IllegalArgumentException("房间操作无效");
+        };
+        if (snapshot.getPhase() != (action.equals("start") ? GamePhase.ROOM : GamePhase.MENU)) {
+            throw new IllegalStateException("当前阶段无法进行该房间操作");
+        }
+        client.submit(command, response -> {
+            if (response instanceof CommandResult.Rejected rejected) {
+                result.completeExceptionally(new IllegalStateException(rejected.getMessage()));
+            } else result.complete(Map.of("action", action));
+            return Unit.INSTANCE;
+        });
+    }
+
+    private void joinLive(CompletableFuture<Object> result) {
+        if (!engine.bX.B || !engine.bG || engine.bH || client.snapshot().getPhase() != GamePhase.PLAYING) {
+            throw new IllegalStateException("请先在游戏窗口加入正在进行的联网对局");
+        }
+        if (controlled()) throw new IllegalStateException("当前已有 MCP 控制会话");
+        if (engine.bs == null || engine.bs.k < 0 || engine.bs.r < 0) throw new IllegalStateException("需要玩家席位");
+        player = Gdx.input.getInputProcessor();
+        if (player == null) throw new IllegalStateException("联网对局没有可接管的玩家输入处理器");
+        Gdx.input.setInputProcessor(null);
+        playerTeam = engine.bs.k;
+        multiplayer = true;
+        lastAction = "接管联网对局";
+        result.complete(Map.of("mode", "multiplayer", "tick", engine.bx,
+                "width", Gdx.graphics.getWidth(), "height", Gdx.graphics.getHeight(), "outcome", outcome()));
+    }
+
+    private void start(String id, int difficulty, int aiCount, int alliedAiCount, boolean teamedUp,
+            CompletableFuture<Object> result) {
         var scenario = content.content().getScenarios().stream().filter(map -> map.getId().equals(id))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("找不到地图 " + id));
         if (scenario.getKind().name().equals("SANDBOX") || difficulty < -2 || difficulty > 3) {
             throw new IllegalArgumentException("地图类型或难度无效");
         }
-        var options = id.startsWith("SKIRMISH:") ? new SkirmishOptions(1, 0, true) : null;
+        var options = id.startsWith("SKIRMISH:") ? new SkirmishOptions(aiCount, alliedAiCount, teamedUp) : null;
+        if (options == null && (aiCount != 1 || alliedAiCount != 0 || !teamedUp)) {
+            throw new IllegalArgumentException("AI 队伍配置仅适用于遭遇战地图");
+        }
+        if (options != null && aiCount + 1 > com.corrodinggames.rts.appFramework.c.a(scenario.getMapId())) {
+            throw new IllegalArgumentException("AI 数量超过地图出生点数量");
+        }
         var request = new GameContentRequest.StartScenario(id, difficulty, options);
         release();
         if (client.snapshot().getPhase() == GamePhase.MENU) load(request, result);
@@ -178,7 +282,10 @@ final class DesktopSession {
                 engine.cb.d(name);
                 if (!engine.cb.k()) throw new IllegalStateException("原版录制启动失败");
                 prepareScreen();
-                result.complete(Map.of("anchor", engine.t() + ":" + request, "width", Gdx.graphics.getWidth(),
+                var options = request.getSkirmish();
+                result.complete(Map.of("ai_count", options == null ? 1 : options.getAiCount(),
+                        "allied_ai_count", options == null ? 0 : options.getAlliedAiCount(),
+                        "teamed_up", options == null || options.getTeamedUp(), "anchor", engine.t() + ":" + request, "width", Gdx.graphics.getWidth(),
                         "height", Gdx.graphics.getHeight(), "tick_rate", 60, "state", state()));
             } catch (Exception error) {
                 release();
@@ -190,6 +297,22 @@ final class DesktopSession {
 
     private Map<String, Object> state() {
         return Map.of("tick", engine.bx, "digest", Long.toHexString(engine.cb.f()), "outcome", outcome());
+    }
+
+    private Map<String, Object> liveAct(JsonValue params) {
+        if (!multiplayer || !engine.bX.B || !engine.bG || engine.bH) {
+            throw new IllegalStateException("联网控制会话已结束，请重新加入");
+        }
+        JsonValue events = params.require("inputs");
+        String intent = params.getString("intent", "");
+        if (!events.isArray() || events.size == 0 || events.size > MAX_LIVE_EVENTS) {
+            throw new IllegalArgumentException("联网输入数量无效");
+        }
+        for (JsonValue event : events) input(event);
+        engine.ad();
+        lastAction = intent.replaceAll("\\s+", " ");
+        return Map.of("mode", "multiplayer", "tick", engine.bx, "outcome", outcome(),
+                "applied_events", events.size);
     }
 
     private String outcome() {
@@ -287,8 +410,20 @@ final class DesktopSession {
         if (!frame.isDone() || engine.bx != tick) throw new IllegalStateException("绘制目标 tick " + tick + "，实际 " + engine.bx);
     }
 
+    private Screen captureScreen() {
+        if (!multiplayer) return new Screen(engine.bx, frame);
+        Future<CapturedFrame> requested = capture.request();
+        var tick = new CompletableFuture<Integer>();
+        pendingCapture = new PendingCapture(requested, tick);
+        return new Screen(tick, requested);
+    }
+
     /** 截图包含 UI，PNG 编码交给连接线程，避免在 GL 线程上等待 Future。 */
-    record Screen(int tick, Future<CapturedFrame> frame) {
+    record Screen(Future<Integer> tick, Future<CapturedFrame> frame) {
+        Screen(int tick, Future<CapturedFrame> frame) {
+            this(CompletableFuture.completedFuture(tick), frame);
+        }
+
         Map<String, Object> encode() throws ExecutionException, InterruptedException, IOException {
             CapturedFrame image = frame.get();
             var rgb = new BufferedImage(image.getWidth(), image.getHeight(), BufferedImage.TYPE_INT_RGB);
@@ -302,10 +437,12 @@ final class DesktopSession {
             }
             var out = new ByteArrayOutputStream();
             ImageIO.write(rgb, "png", out);
-            return Map.of("tick", tick, "width", image.getLogicalWidth(), "height", image.getLogicalHeight(),
+            return Map.of("tick", tick.get(), "width", image.getLogicalWidth(), "height", image.getLogicalHeight(),
                     "png", Base64.getEncoder().encodeToString(out.toByteArray()));
         }
     }
+
+    private record PendingCapture(Future<CapturedFrame> frame, CompletableFuture<Integer> tick) { }
 
     private static String describe(JsonValue event) {
         String type = event.getString("type");
@@ -388,11 +525,21 @@ final class DesktopSession {
 
     void release() {
         if (!controlled()) return;
+        if (arena != null) {
+            arena.release();
+            arena = null;
+        }
         keys.forEach(player::keyUp);
         buttons.forEach(button -> player.touchUp(x, y, 0, button));
         keys.clear();
         buttons.clear();
         Gdx.input.setInputProcessor(player);
+        if (multiplayer) {
+            multiplayer = false;
+            player = null;
+            frame = null;
+            return;
+        }
         engine.cf = originalController;
         computer = null;
         player = null;
