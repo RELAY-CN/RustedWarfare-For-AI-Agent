@@ -133,3 +133,30 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
             assert len(orders) == result["accepted"]
             assert 600 == result["tick"]
             assert (await client.call_tool("rw_advance")).isError
+
+        # 本局只用本方视野搜索攻击目标，禁止向友军或过期 ID 集火。
+        opened = await client.call_tool('rw_start', dict(
+            scenario_id='SKIRMISH:maps/skirmish/[p2]Small_Island (2p).tmx', difficulty=3))
+        assert not opened.isError, opened.content
+
+        async def act(orders, ticks=0):
+            response = await client.call_tool('map-model-act', dict(orders=orders, ticks=ticks))
+            assert not response.isError, response.content
+            return response.structuredContent or json.loads(response.content[0].text)
+
+        initial = await act([])
+        base = next(u for u in initial['players'][0]['units'] if u['type'] == 'commandCenter')
+        await act([dict(unit=base['id'], team=0, kind='produce', type='scout')], 600)
+        state = await act([], 300)
+        scout = next(u for u in state['players'][0]['units'] if u['type'] == 'scout')
+        focus = dict(unit=scout['id'], team=0, kind='focus')
+        for target in (base['id'], -1):
+            assert 0 == (await act([dict(focus, target=target)]))['accepted']
+        state = await act([dict(unit=scout['id'], team=0, kind='move', x=950, y=390)], 600)
+        for _ in range(12):
+            enemies = [u for u in state['players'][0]['units'] if u['side'] == 'enemy']
+            if enemies:
+                break
+            state = await act([], 120)
+        assert enemies
+        assert 1 == (await act([dict(focus, target=enemies[0]['id'])]))['accepted']

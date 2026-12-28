@@ -276,7 +276,7 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
     @mcp.tool(name="map-model-act")
     async def model_act(orders: Annotated[list[dict], Field(max_length=512)],
                         ticks: Annotated[int, Field(ge=0, le=600)] = 0) -> dict:
-        """单机从 rw_start 的第零帧接管同队席位，联网只控制自己且 ticks 必须为零。空数组读取观测。每条命令包含 team、unit、kind（produce/build/attack/move），生产建造填 type，除生产外填世界坐标 x、y。"""
+        """单机从 rw_start 的第零帧接管同队席位，联网只控制自己且 ticks 必须为零。空数组读取观测。每条命令包含 team、unit、kind（produce/build/attack/move/focus），生产建造填 type，建造、攻击移动和移动填世界坐标 x、y，集火填可见敌军 ID target。"""
         async with lock:
             if session.multiplayer and ticks:
                 raise HostError("联网对局不能控制帧。")

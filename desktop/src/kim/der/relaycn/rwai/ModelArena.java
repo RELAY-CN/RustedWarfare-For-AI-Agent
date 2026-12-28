@@ -128,8 +128,12 @@ final class ModelArena {
         if (!orders.isArray() || orders.size > 512) throw new IllegalArgumentException("命令数组最多 512 项");
         if (orders.size == 0) return 0;
         var actors = new HashMap<Long, y>();
+        var targets = new HashMap<Long, am>();
         for (Object item : am.bE) {
-            if (item instanceof y actor && active(actor) && seats.contains(actor.bX) && actor.cm >= 1) {
+            am unit = (am) item;
+            if (!active(unit)) continue;
+            targets.put(unit.eh, unit);
+            if (unit instanceof y actor && seats.contains(actor.bX) && actor.cm >= 1) {
                 actors.put(actor.eh, actor);
             }
         }
@@ -143,10 +147,21 @@ final class ModelArena {
             if (!(x >= 0 && x < engine.bL.i() && y >= 0 && y < engine.bL.j())) {
                 throw new IllegalArgumentException("世界坐标越界");
             }
-            if (!kind.equals("produce") && (!order.has("x") || !order.has("y"))) {
+            if (!kind.equals("produce") && !kind.equals("focus") && (!order.has("x") || !order.has("y"))) {
                 throw new IllegalArgumentException("需要提供目标坐标");
             }
             switch (kind) {
+                case "focus" -> {
+                    // 下令时按实际控制席位复查视野。am 重载指定攻击目标，y 重载用于选兵。
+                    am target = targets.get(order.getLong("target"));
+                    if (target == null || !actor.l() || actor.bI() || !actor.bX.c(target.bX)
+                            || !target.d(actor.bX)) continue;
+                    commands.add(() -> {
+                        var command = engine.cf.a(actor.bX);
+                        command.a(actor);
+                        command.a(target);
+                    });
+                }
                 case "attack", "move" -> commands.add(() -> {
                     var command = engine.cf.a(actor.bX);
                     command.a(actor);

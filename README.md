@@ -49,7 +49,7 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 
 联网可在窗口加入游戏，也可以调用 `map-model-room`。房主用 `action=host` 创建非公开房间，其他客户端用 `action=join` 并提供 `address`，双方可传玩家名 `name` 和相同房间口令。用 `action=status` 查询阶段与人数，房主用 `action=start` 开局。每个客户端需要独立游戏目录和 MCP 端口。
 
-进入 PLAYING 后调用 `rw_live_join`。`rw_observe`、`rw_units` 和 `rw_act` 随游戏实时运行。模型可用 `map-model-act` 控制本机席位，联网 `ticks` 必须为 0，禁止暂停、步进、回退和回放。`rw_release` 归还输入控制。每条模型命令填写 `team`、`unit` 和 `kind`。`build`、`produce` 的 `type` 取自本单位 `options`，`build`、`move`、`attack` 使用世界坐标 `x,y`。返回值 `accepted` 统计进入原生命令队列的数量，实际建造结果由后续视野快照确认。
+进入 PLAYING 后调用 `rw_live_join`。`rw_observe`、`rw_units` 和 `rw_act` 随游戏实时运行。模型可用 `map-model-act` 控制本机席位，联网 `ticks` 必须为 0，禁止暂停、步进、回退和回放。`rw_release` 归还输入控制。每条模型命令填写 `team`、`unit` 和 `kind`。`build`、`produce` 的 `type` 取自本单位 `options`，`build`、`move`、`attack` 使用世界坐标 `x,y`。`focus` 用 `target` 指定当前席位可见的敌军 ID，移动战斗单位可执行。失效、不可见或友方目标会跳过。返回值 `accepted` 统计进入原生命令队列的数量，实际建造结果由后续视野快照确认。
 
 ## 给模型的目标
 
