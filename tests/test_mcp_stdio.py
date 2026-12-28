@@ -68,6 +68,11 @@ class FakeGameHost:
         params = request["params"]
         if method == "maps":
             return [{"id": "CHALLENGE:maps/survival/test.tmx", "title": "Local Survival", "mode": "survival"}]
+        if method == "catalog":
+            if params["against"] == "unknown":
+                raise ValueError("未知目标类型")
+            return {"request": params, "units": [{"type": "gunShip", "max_shield": 0,
+                                                  "matchup": {"can_target": True, "can_be_targeted": False}}]}
         if method == "start":
             self.tick = 0
             self.replaying = False
@@ -160,10 +165,18 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 await client.initialize()
                 tools = await client.list_tools()
                 names = {tool.name for tool in tools.tools}
-                assert {"rw_maps", "rw_start", "rw_observe", "rw_units", "rw_act", "rw_advance", "rw_seek", "rw_export", "rw_import", "rw_release"} <= names
+                assert {"rw_maps", "rw_start", "rw_observe", "rw_catalog", "rw_units", "rw_act", "rw_advance", "rw_seek", "rw_export", "rw_import", "rw_release"} <= names
 
                 prompt = await client.get_prompt("rw_player", {"objective": "保护基地"})
                 assert "rw_units" in prompt.messages[0].content.text
+                assert "rw_catalog" in prompt.messages[0].content.text
+                params = {"query": "gunShip", "against": "c_tank", "offset": 0, "limit": 1}
+                catalog = structured(await client.call_tool("rw_catalog", params))
+                assert params == catalog["request"]
+                assert 0 == catalog["units"][0]["max_shield"]
+                assert catalog["units"][0]["matchup"]["can_target"]
+                for invalid in ({"limit": 0}, {"limit": 101}, {"offset": -1}, {"query": "a" * 513}):
+                    assert (await client.call_tool("rw_catalog", invalid)).isError
                 assert (await client.call_tool("rw_units")).isError
                 maps = await client.call_tool("rw_maps")
                 assert structured(maps) == [{
@@ -177,6 +190,8 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 observation = await client.call_tool("rw_observe")
                 frame_id = re.search(r"frame_id=([0-9a-f]{32})", text_content(observation)).group(1)
                 assert any(item.type == "image" for item in observation.content)
+                assert (await client.call_tool("rw_catalog", {"against": "unknown"})).isError
+                assert not (await client.call_tool("rw_catalog")).isError
 
                 snapshot = structured(await client.call_tool("rw_units", {"scope": "own"}))
                 assert snapshot["tick"] == 0 and snapshot["scope"] == "own"

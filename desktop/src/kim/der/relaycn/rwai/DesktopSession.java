@@ -92,6 +92,10 @@ final class DesktopSession {
                         .toList());
                 return;
             }
+            if (method.equals("catalog")) {
+                result.complete(UnitSnapshot.catalog(params));
+                return;
+            }
             if (engine.bX.B) throw new IllegalStateException("仅支持本地对局");
             if (method.equals("start")) {
                 start(params.getString("scenario_id"), params.getInt("difficulty"), result);

@@ -1,0 +1,104 @@
+"""显式启用时连接独占的 PC 1.15 原版宿主，测试会替换当前对局。"""
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+import pytest
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+@pytest.mark.skipif(os.getenv("RW_TEST_PC") != "1", reason="需要独立 PC 游戏宿主")
+@pytest.mark.asyncio
+async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "rw_ai_mcp.server"],
+        env={**os.environ, "PYTHONPATH": str(root / "src"), "RW_AGENT_RUNS": str(tmp_path)},
+        cwd=root,
+    )
+    async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+
+        async def call(name, **args):
+            result = await client.call_tool(name, args)
+            assert not result.isError, result.content
+            return result.structuredContent or json.loads(result.content[0].text)
+
+        async def catalog():
+            rows = []
+            while True:
+                page = await call("rw_catalog", against="c_tank", offset=len(rows), limit=100)
+                assert len(rows) == page["offset"]
+                assert min(100, page["total"] - len(rows)) == len(page["units"])
+                rows.extend(page["units"])
+                if len(rows) == page["total"]:
+                    break
+            types = {row["type"]: row for row in rows}
+            assert len(rows) == len(types)
+            for row in rows:
+                assert {"armour", "max_shield", "max_hp", "max_energy", "weapons"} <= row.keys()
+                assert row["credits"] == row["price"]["credits"]
+                for index, weapon in enumerate(row["weapons"]):
+                    assert index == weapon["index"]
+                    assert {"damage", "delay_ticks", "warmup_ticks", "range", "min_range"} <= weapon.keys()
+                    if weapon["can_target"]:
+                        assert weapon["can_attack"] and row["matchup"]["can_target"]
+            return types
+
+        types = await catalog()
+        assert "c_tank" == types["tank"]["replaced_by"]
+        assert 5000 == types["experimentalHoverTank"]["max_shield"]
+        assert 350 == types["c_tank"]["price"]["credits"]
+        assert 25 == types["c_tank"]["weapons"][0]["projectile"]["direct_damage"]
+        assert len(types["heavyBattleship"]["weapons"]) > 1
+        assert not types["c_interceptor"]["weapons"][0]["can_attack"]
+        assert types["gunShip"]["matchup"]["can_target"]
+        assert not types["gunShip"]["matchup"]["can_be_targeted"]
+        assert [] == (await call("rw_catalog", offset=len(types)))["units"]
+        assert (await client.call_tool("rw_catalog", {"against": "unknown_type"})).isError
+        reverse = await call("rw_catalog", query="C_TANK", against="gunShip")
+        matchup = reverse["units"][0]["matchup"]
+        assert not matchup["can_target"] and matchup["can_be_targeted"]
+
+        start = await call("rw_start", scenario_id="CHALLENGE:maps/survival/[o1]Surrounded.tmx", difficulty=-2)
+        frame = await client.call_tool("rw_observe", {})
+        assert any(item.type == "image" for item in frame.content)
+        frame_id = re.search(r"frame_id=([0-9a-f]{32})", frame.content[0].text)[1]
+        before = await call("rw_units", scope="own")
+        assert 0 == start["tick"] == before["tick"]
+        loaded = await catalog()
+        # 预览样本所在的地形会改变建造者和运输艇的原生速度。
+        assert types.keys() == loaded.keys()
+        for key, unit in types.items():
+            assert {k: v for k, v in unit.items() if k != "speed"} == {
+                k: v for k, v in loaded[key].items() if k != "speed"
+            }
+        assert before == await call("rw_units", scope="own")
+        builder = next(unit for unit in before["units"] if unit["type"] == "builder" and "screen" in unit)
+        for key in ("max_hp", "max_shield", "armour", "weapons"):
+            assert types["builder"][key] == builder[key]
+        await call("rw_act", frame_id=frame_id, intent="选中建造者", actions=[{"kind": "click", "at": builder["screen"]}])
+        selected = await call("rw_units", scope="selected")
+        assert builder["id"] == selected["units"][0]["id"]
+        assert selected["units"][0]["actions"]
+        frame = await client.call_tool("rw_observe", {})
+        frame_id = re.search(r"frame_id=([0-9a-f]{32})", frame.content[0].text)[1]
+        point = builder["screen"]
+        await call("rw_act", frame_id=frame_id, intent="向东移动建造者", actions=[{
+            "kind": "click", "button": "right", "at": {"x": point["x"] + 90, "y": point["y"]},
+        }])
+        end = await call("rw_advance", ticks=60)
+        moved = await call("rw_units", scope="own")
+        assert builder["world"] != next(u["world"] for u in moved["units"] if u["id"] == builder["id"])
+        assert start["digest"] == (await call("rw_seek", tick=0))["digest"]
+        assert end["digest"] == (await call("rw_seek", tick=end["tick"]))["digest"]
+        exported = await call("rw_export", video_stride=10)
+        assert exported["replay_verified"], exported
+        assert Path(exported["video"]).stat().st_size > 0
+        assert end["digest"] == (await call("rw_import", run_id=exported["run_id"]))["digest"]
+        assert (await call("rw_release"))["released"]

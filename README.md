@@ -45,7 +45,11 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 
 ## 给模型的目标
 
-选择 `rw_player` 提示，将以下任一句作为 `objective`。服务也会通过 MCP 初始化指令提供操作约定。
+在支持项目技能的 Codex 中打开本仓，连接上述 MCP，使用 [rw-player 示例 Skill](.agents/skills/rw-player/SKILL.md)。例如：
+
+> $rw-player 打 Fire Bridge，难度 -2。查图鉴选克制兵种，赢后导出回放和视频。
+
+其他 MCP 客户端可选择 `rw_player` 提示，将以下任一句作为 `objective`。服务也会通过 MCP 初始化指令提供操作约定。
 
 > Fire Bridge 双人图，难度 -2，击败电脑。先采矿，再建双机场，编组清理敌方工厂和建造者。确认 victory 后导出，视频步长 60。
 
@@ -56,6 +60,7 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 | 工具 | 用法 |
 | --- | --- |
 | `rw_maps` / `rw_start` | 选地图 `scenario_id` 与 `difficulty`（-2 到 3，默认 0）。遭遇战配置一名本地电脑。开局替换内存时间线，请先导出要保留的记录。 |
+| `rw_catalog` | 开局前后查已加载的全部单位类型。`query` 按类型 ID 或当前语言名称做子串匹配，忽略大小写。`against` 填精确的目标 `type`。 |
 | `rw_observe` | 获取当前 PNG 和一次性 `frame_id`。坐标从图片左上角起算。 |
 | `rw_units` | 读取资金、波次、生命、护盾、建造进度、移动、射程、攻击目标和己方命令。`scope` 可选 `visible`、`own`、`enemy`、`selected`，受玩家视野限制。用 `offset` 和 `limit`（最多 100）翻页。先观察才能取得画面内单位的 `screen`。选中己方单位后查 `selected` 的 `actions`，读取说明、价格、可用性和队列。 |
 | `rw_act` | 提交最新 `frame_id`、`intent` 及 1–16 个 `actions`。支持 `click`、`drag`、`scroll`、`key`，点击和拖动可带 `shift`、`ctrl`、`alt`。点击消耗 2 tick，拖动 3 tick。界面变化后重新观察。 |
@@ -71,6 +76,21 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 {"frame_id":"替换为最新的32位ID","intent":"选中建造者查看炮塔价格","actions":[{"kind":"click","at":{"x":456,"y":480}}]}
 ```
 
+### 查单位与克制关系
+
+调用 `rw_catalog`，例如查看炮艇机 `gunShip`对坦克的攻击条件。
+
+```json
+{"query":"gunShip","against":"c_tank","offset":0,"limit":10}
+```
+
+PC 1.15 中 `gunShip` 价格 800，射程 140。对 `c_tank` 返回 `matchup.can_target=true`、`can_be_targeted=false`。反查时交换两种 `type`。先看兼容性再比较 `range` 和 `enemy_range`，后两者即使无法锁定也可能有值。原生判定基于预览样本，实战还受地形、距离、飞行高度、潜水、变形和其他单位支援影响。
+
+- 省略 `query` 遍历全部，`offset` 从 0 开始，每次加本页 `units` 长度，到 `total` 为止。`limit` 默认 10，范围 1–100。实测原版副本共 173 个类型，含内部对象、替代前的类型及不同形态，数量随加载内容变化。`tank.replaced_by` 为 `c_tank`，以战场 `type` 和选中单位 `actions` 确认可生产兵种。
+- `max_hp`、`max_shield`、`max_energy` 和 `armour` 描述防护和能量。使用自定义单位系统的类型还提供 `shield_regen`、`hp_regen`。`rw_units` 另给当前 `hp`、`shield`、`shield_cooldown`、`energy` 和 `ammo`。`speed` 取原生当前值，可能随样本地形或起飞状态变化。
+- `price` 和可选 `streaming_price` 分别列出初始及持续费用，包括 `credits`、`energy`、`hp`、`shield`、`ammo`、自定义资源 `custom` 和游戏显示文本 `text`。`tech`、`build_speed` 和 `requires_resource_pool` 描述科技、建造速率和资源点要求。
+- `weapons` 按原生炮塔索引返回。检查 `can_attack` 及指定目标时的 `can_target`，再看 `damage`、`delay_ticks`、`warmup_ticks`、`range` 和 `min_range`。可读取弹药定义时，`projectile` 含直击、范围伤害、半径、穿甲及护盾、机体和建筑倍率。部分硬编码武器的伤害接口会返回 0，连射、联动炮塔和特殊伤害需结合实战判断。
+
 ### 输出文件
 
 `RW_AGENT_RUNS/<run_id>/` 下的三个文件可单独使用。
@@ -82,5 +102,12 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 ## 验证范围
 
 运行 `.venv/Scripts/python.exe -m pytest -q` 以真实 stdio 子进程和测试宿主核对工具、分支、断线恢复、失步检测、清单和视频。桌面端通过 Framework 取得 `GameClient`、`GameContent` 和 `FrameCapture`，PC 1.15 引擎适配集中在 `desktop/src`。单步检查模拟计数器，暂停绘制时检查 tick 保持一致。
+
+要在独占的原版 PC 宿主上重跑图鉴与输入测试，在已配置同一 `RW_AGENT_TOKEN` 和端口的 PowerShell 中执行以下命令。测试会开新局并替换当前对局，逐页核对图鉴、选择并移动建造者，再验证回退、原版回放、视频与清单导入。
+
+```powershell
+$env:RW_TEST_PC = '1'
+.venv/Scripts/python.exe -m pytest -q tests/test_pc_catalog.py
+```
 
 实机通过 MCP 与脚本辅助输入，在 Fire Bridge (2p) 难度 -2 对一名电脑于 tick 188875 取得 `victory`，重新导入得到相同摘要 `ea47056`。Surrounded 测试建塔、回退、分支和第 8 波生存。内置无尽生存按波次和基地状态验收。当前入口面向 PC 单机，联网时拒绝帧控制。Android、独立原版播放器和其他模型的自主胜率尚未验证。

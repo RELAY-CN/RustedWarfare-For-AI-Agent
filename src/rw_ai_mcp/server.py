@@ -22,6 +22,7 @@ from .video import VideoRecorder
 INSTRUCTIONS = """
 你通过这组工具以玩家视角操作《铁锈战争》的本地对局。先用 rw_maps 查地图 ID，随后用 rw_start 开局。
 每次决策先看 rw_observe 返回的 PNG、tick 和 frame_id。点击、拖拽和滚轮使用这张图的左上角像素坐标。
+用 rw_catalog 查全兵种图鉴，query 搜类型或名称，against 填敌军 type 查看双方能否锁定及射程。遇到 replaced_by 查替代类型。按 can_target 筛选可用炮塔，结合护盾、装甲、价格、地形和实际生产动作判断。
 用 rw_units 查询资金、单位坐标、属性和当前命令。选中己方单位后用 scope=selected 查看建造、升级、价格和队列。
 只点击图内的 screen 坐标，结合截图识别菜单按钮。用 rw_act 提交短操作，并在 intent 里说明操作目的。界面变化后先重看画面，再点新出现的按钮。
 左键选择，连续双击可选同类。右键移动或攻击，左键点小地图切换视野。用单位的 order、queued、progress 和资金变化核实命令。游戏在工具之间保持暂停。用 rw_advance 推进生产和战斗，紧急情况多观察，安全时可一次推进较多 tick。
@@ -241,6 +242,17 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
                 )),
                 ImageContent(type="image", mimeType="image/png", data=base64.b64encode(data).decode("ascii")),
             ]
+
+    @mcp.tool()
+    async def rw_catalog(
+        query: Annotated[str, Field(max_length=512)] = "",
+        against: Annotated[str, Field(max_length=512)] = "",
+        offset: Annotated[int, Field(ge=0, le=2147483647)] = 0,
+        limit: Annotated[int, Field(ge=1, le=100)] = 10,
+    ) -> dict:
+        """开局前后分页查全部已加载单位类型、价格、防护及武器。query 匹配类型或名称，against 用准确 type 查询默认形态的双向目标判定。"""
+        async with lock:
+            return await connection.call("catalog", query=query, against=against, offset=offset, limit=limit)
 
     @mcp.tool()
     async def rw_units(
