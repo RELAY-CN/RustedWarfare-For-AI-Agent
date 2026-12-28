@@ -1,0 +1,407 @@
+"""通过 MCP stdio 提供游戏观察、玩家输入和可复刻的本地时间线。"""
+
+import asyncio
+import base64
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Annotated, Literal
+from uuid import uuid4
+
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import ImageContent, TextContent
+from PIL import Image
+from pydantic import Field
+
+from .capture import model_png, open_frame
+from .inputs import Action, GameInput, input_batches
+from .timeline import MAX_STEP, ComputerOrder, Segment, Start, State, Timeline
+from .transport import GameConnection, HostError
+from .video import VideoRecorder
+
+INSTRUCTIONS = """
+你通过这组工具以玩家视角操作《铁锈战争》的本地对局。先用 rw_maps 查地图 ID，随后用 rw_start 开局。
+每次决策先看 rw_observe 返回的 PNG、tick 和 frame_id。点击、拖拽和滚轮使用这张图的左上角像素坐标。
+用 rw_units 查询资金、单位坐标、属性和当前命令。选中己方单位后用 scope=selected 查看建造、升级、价格和队列。
+只点击图内的 screen 坐标，结合截图识别菜单按钮。用 rw_act 提交短操作，并在 intent 里说明操作目的。界面变化后先重看画面，再点新出现的按钮。
+左键选择，连续双击可选同类。右键移动或攻击，左键点小地图切换视野。用单位的 order、queued、progress 和资金变化核实命令。游戏在工具之间保持暂停。用 rw_advance 推进生产和战斗，紧急情况多观察，安全时可一次推进较多 tick。
+优先保护初始单位，发展经济和生产，根据地图目标守住波次或击败对方。用 rw_seek 回退试另一条路线。
+每秒 60 tick，每次推进 1 到 600 tick。无尽生存用 rw_units 的 wave 和基地血量判断是否达成目标。以工具回报的 outcome 判断胜负。胜利后导出指令、原版回放和视频。联网对局不提供帧控制。
+""".strip()
+
+MAX_IMPORT_BYTES = 64 * 1024 * 1024
+RunId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+View = Annotated[str, Field(min_length=1, max_length=512)]
+
+
+class Session:
+    """保留分支和当前位置，并在重演时核对宿主状态。"""
+
+    def __init__(self, host: GameConnection) -> None:
+        self.host = host
+        self.timeline: Timeline | None = None
+        self.recording = False
+        self.live = False
+        self.synced = False
+        self.replay_data: bytes | None = None
+        self.observation: tuple[str, tuple[int, int]] | None = None
+
+    def saved(self) -> Timeline:
+        """失去控制时仍可导出和恢复已确认的记录。"""
+        if self.timeline is None:
+            raise HostError("请先用 rw_start 或 rw_import 载入对局。")
+        return self.timeline
+
+    def current(self, require_live: bool = True) -> Timeline:
+        """调用实机前确认当前租约有已知状态。"""
+        timeline = self.saved()
+        if require_live and not self.live:
+            raise HostError("当前处于只读原版回放，请用 rw_seek 恢复输入控制。")
+        if not self.synced:
+            raise HostError("实机状态待重新同步，请用 rw_seek 恢复已记录的 tick。")
+        return timeline
+
+    def invalidate(self) -> None:
+        """一次未确认的宿主操作足以使画面和游标失效。"""
+        self.synced = False
+        self.observation = None
+
+    async def start(self, scenario_id: str, difficulty: int) -> Timeline:
+        """取得已暂停的 tick 0 对局。"""
+        self.invalidate()
+        initial = Start.model_validate(await self.host.call("start", scenario_id=scenario_id, difficulty=difficulty))
+        self.recording = True
+        self.live = True
+        self.replay_data = None
+        self.timeline = Timeline(
+            scenario_id=scenario_id, difficulty=difficulty, start=initial,
+            branches={"main": []}, branch="main", cursor=initial.state,
+        )
+        self.synced = True
+        return self.timeline
+
+    async def step(
+        self, previous: State, ticks: int, inputs: list[GameInput], intent: str,
+        computer: list[ComputerOrder] | None = None,
+    ) -> Segment:
+        """读取宿主实际执行到的 tick，核对正常步进和终局停步。"""
+        params = {"ticks": ticks, "intent": intent, "inputs": [event.model_dump() for event in inputs]}
+        # 空数组表示该区间的电脑确实没有下令，缺省时由游戏正常决策。
+        if computer is not None:
+            params["computer"] = [order.model_dump() for order in computer if previous.tick <= order.tick < previous.tick + ticks]
+        reply = await self.host.call("step", **params)
+        orders = reply.pop("computer", None)
+        state = State.model_validate(reply)
+        advanced = state.tick - previous.tick
+        if not 1 <= advanced <= ticks or (advanced < ticks and state.outcome == "playing"):
+            raise HostError(f"宿主从 tick {previous.tick} 请求推进 {ticks}，实际到达 {state.tick}。")
+        return Segment(inputs=inputs, computer=orders, state=state, intent=intent)
+
+    async def append(self, ticks: int, inputs: list[GameInput], intent: str) -> Timeline:
+        """只把成功执行的模拟步写入当前分支。"""
+        timeline = self.current()
+        if timeline.cursor.outcome != "playing":
+            raise HostError("对局已结束。可导出当前路线，或回退后继续尝试。")
+        self.invalidate()
+        segment = await self.step(timeline.cursor, ticks, inputs, intent)
+        branch = timeline.branch
+        if timeline.cursor.tick < timeline.tip(branch):
+            branch = timeline.fork(branch, timeline.cursor)
+        timeline.branches[branch].append(segment)
+        self.timeline = timeline.model_copy(update={"branch": branch, "cursor": segment.state})
+        self.synced = True
+        return self.timeline
+
+    async def frame(self, initial: Start, state: State) -> Image.Image:
+        """只接受当前 tick 和逻辑分辨率匹配的已渲染画面。"""
+        reply = await self.host.call("capture")
+        if (reply["tick"], reply["width"], reply["height"]) != (state.tick, initial.width, initial.height):
+            raise HostError("截图 tick 或输入分辨率已变化。请恢复时间线并保持游戏视窗大小。")
+        return open_frame(reply["png"])
+
+    async def restore(
+        self, timeline: Timeline, branch: str, tick: int,
+        recorder: VideoRecorder | None = None, stride: int = 1, ctx: Context | None = None,
+        native_replay: bool = False,
+    ) -> Timeline:
+        """从输入或原版回放恢复目标分支，可按固定 tick 间隔采样。"""
+        if branch not in timeline.branches:
+            raise ValueError(f"找不到分支 {branch!r}。")
+        if not 0 <= tick <= timeline.tip(branch):
+            raise ValueError(f"tick 必须位于 0 到 {timeline.tip(branch)}。")
+        self.invalidate()
+        if native_replay:
+            state = State.model_validate(await self.host.call("playRecording"))
+            self.recording = False
+            self.live = False
+        else:
+            initial = Start.model_validate(await self.host.call(
+                "start", scenario_id=timeline.scenario_id, difficulty=timeline.difficulty,
+            ))
+            if initial != timeline.start:
+                raise HostError("开局状态与指令清单不一致。请核对游戏、地图、难度及逻辑分辨率。")
+            self.recording = True
+            self.live = True
+            self.replay_data = None
+            state = initial.state
+        if state != timeline.start.state:
+            raise HostError(f"回放开局与指令清单不一致，tick={state.tick}。")
+        if recorder is not None:
+            recorder.write(await self.frame(timeline.start, state))
+        next_report = MAX_STEP
+        for segment in timeline.branches[branch]:
+            if state.tick >= tick:
+                break
+            endpoint = min(tick, segment.state.tick)
+            inputs = segment.inputs
+            while state.tick < endpoint:
+                stop = endpoint if recorder is None else min(endpoint, (state.tick // stride + 1) * stride)
+                intent = segment.intent if not native_replay or segment.inputs else ""
+                step = await self.step(
+                    state, stop - state.tick, [] if native_replay else inputs, intent,
+                    None if native_replay else segment.computer,
+                )
+                state = step.state
+                inputs = []
+                if state.tick != stop:
+                    raise HostError(f"重演在 tick {state.tick} 提前结束，目标为 {stop}。")
+                if recorder is not None and (state.tick % stride == 0 or state.tick == tick):
+                    recorder.write(await self.frame(timeline.start, state))
+                if ctx is not None and state.tick >= next_report:
+                    await ctx.report_progress(state.tick, tick, "重演游戏时间线")
+                    next_report = state.tick + MAX_STEP
+            # 原版以观众身份播放，只核对模拟摘要。胜负来自实际玩家对局。
+            if native_replay and state.tick == segment.state.tick and state.digest == segment.state.digest:
+                state = segment.state
+            if state.tick == segment.state.tick and state != segment.state:
+                raise HostError(f"重演在 tick {state.tick} 与记录分歧。")
+        if timeline.branch == branch and timeline.cursor.tick == tick and timeline.cursor != state:
+            raise HostError(f"重演在指令清单游标 tick {tick} 与记录分歧。")
+        self.timeline = timeline.model_copy(update={"branch": branch, "cursor": state})
+        self.synced = True
+        return self.timeline
+
+
+def location(timeline: Timeline) -> dict:
+    """返回模型可使用的对局进度和分支位置。"""
+    return {
+        **timeline.cursor.model_dump(),
+        "branch": timeline.branch,
+        "branch_ends": {name: timeline.tip(name) for name in timeline.branches},
+        "scenario_id": timeline.scenario_id,
+        "tick_rate": timeline.start.tick_rate,
+    }
+
+
+def create_server(host: GameConnection | None = None, runs: Path | None = None) -> FastMCP:
+    """创建 MCP 服务并在客户端退出时归还游戏控制。"""
+    connection = GameConnection() if host is None else host
+    session = Session(connection)
+    runs = (runs if runs is not None else Path(os.getenv("RW_AGENT_RUNS", "runs"))).resolve()
+    lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def lifespan(_: FastMCP):
+        try:
+            yield
+        finally:
+            await connection.close()
+
+    mcp = FastMCP("Rusted Warfare AI", instructions=INSTRUCTIONS, lifespan=lifespan)
+
+    @mcp.tool()
+    async def rw_maps() -> list[dict]:
+        """列出可开局的本地战役、生存和遭遇战地图及地图 ID。"""
+        async with lock:
+            return await connection.call("maps")
+
+    @mcp.tool()
+    async def rw_start(scenario_id: View, difficulty: Annotated[int, Field(ge=-2, le=3)] = 0) -> dict:
+        """按 rw_maps 返回的 ID 开始暂停的本地单人对局，会替换内存中的时间线。"""
+        async with lock:
+            return location(await session.start(scenario_id, difficulty))
+
+    @mcp.tool(structured_output=False)
+    async def rw_observe() -> list[TextContent | ImageContent]:
+        """返回玩家实际可见的 PNG 和用于本次像素操作的 frame_id。"""
+        async with lock:
+            timeline = session.current(require_live=False)
+            try:
+                frame = await session.frame(timeline.start, timeline.cursor)
+                data = model_png(frame)
+            except Exception:
+                session.invalidate()
+                raise
+            frame_id = uuid4().hex
+            session.observation = frame_id, frame.size
+            return [
+                TextContent(type="text", text=(
+                    f"{timeline.scenario_id} · tick {timeline.cursor.tick} · {timeline.cursor.outcome} · "
+                    f"{timeline.branch} · {frame.width}×{frame.height} 左上角原点 · frame_id={frame_id}"
+                )),
+                ImageContent(type="image", mimeType="image/png", data=base64.b64encode(data).decode("ascii")),
+            ]
+
+    @mcp.tool()
+    async def rw_units(
+        scope: Literal["visible", "own", "enemy", "selected"] = "visible",
+        offset: Annotated[int, Field(ge=0, le=2147483647)] = 0,
+        limit: Annotated[int, Field(ge=1, le=100)] = 30,
+    ) -> dict:
+        """读取同一 tick 的可见单位、资金和特性。selected 附己方动作。观察后 screen 与 PNG 同坐标。"""
+        async with lock:
+            timeline = session.current(require_live=False)
+            reply = await connection.call("units", scope=scope, offset=offset, limit=limit)
+            if reply["tick"] != timeline.cursor.tick:
+                session.invalidate()
+                raise HostError("单位快照与时间线 tick 不一致，请用 rw_seek 恢复。")
+            # 只在有对应画面时给出可点击的像素，避免混用逻辑分辨率和缩略图。
+            for unit in reply["units"]:
+                point = unit.pop("screen", None)
+                if point is not None and session.observation is not None:
+                    width, height = session.observation[1]
+                    unit["screen"] = {
+                        "x": point["x"] * width // timeline.start.width,
+                        "y": point["y"] * height // timeline.start.height,
+                    }
+            return reply
+
+    @mcp.tool()
+    async def rw_act(
+        frame_id: RunId, actions: Annotated[list[Action], Field(min_length=1, max_length=16)],
+        intent: Annotated[str, Field(min_length=1, max_length=400)], ctx: Context,
+    ) -> dict:
+        """以最新图像坐标执行点击、拖动、按键或滚轮，逐步记录输入和操作目的。"""
+        async with lock:
+            timeline = session.current()
+            observation = session.observation
+            if observation is None or observation[0] != frame_id:
+                raise ValueError("画面已过期，请重新调用 rw_observe 并使用返回的 frame_id。")
+            batches = input_batches(actions, observation[1], (timeline.start.width, timeline.start.height))
+            completed = 0
+            # 手势中途失败时还原分支，断连释放按键，避免记录孤立的按下事件。
+            original = timeline
+            branches = timeline.branches.copy()
+            branches[timeline.branch] = list(branches[timeline.branch])
+            session.timeline = timeline.model_copy(update={"branches": branches})
+            try:
+                for batch in batches:
+                    timeline = await session.append(1, batch, intent)
+                    completed += 1
+                    if timeline.cursor.outcome != "playing":
+                        break
+            except (Exception, asyncio.CancelledError):
+                session.timeline = original
+                session.invalidate()
+                await connection.close()
+                raise
+            await ctx.info(f"玩家输入已推进 {completed} tick，目的为 {intent}，当前 tick {timeline.cursor.tick}。")
+            return {**location(timeline), "intent": intent, "applied_ticks": completed, "requested_ticks": len(batches)}
+
+    @mcp.tool()
+    async def rw_advance(ticks: Annotated[int, Field(ge=1, le=MAX_STEP)] = 1) -> dict:
+        """推进指定数量的模拟 tick 并暂停。输入 1 单步，较大的值用于快进。"""
+        async with lock:
+            previous = session.current().cursor.tick
+            timeline = await session.append(ticks, [], "推进游戏")
+            return {**location(timeline), "advanced_ticks": timeline.cursor.tick - previous}
+
+    @mcp.tool()
+    async def rw_seek(tick: Annotated[int, Field(ge=0)], ctx: Context, branch: str | None = None) -> dict:
+        """重演到已记录的 tick，默认使用当前分支。在旧位置操作会创建新分支。"""
+        async with lock:
+            timeline = session.saved()
+            return location(await session.restore(timeline, timeline.branch if branch is None else branch, tick, ctx=ctx))
+
+    @mcp.tool()
+    async def rw_export(
+        ctx: Context, replay: bool = True, video: bool = True,
+        video_stride: Annotated[int, Field(ge=1, le=60)] = 4,
+    ) -> dict:
+        """保存全部分支的指令清单，并可将当前分支重演为原版 .replay 和静音 MP4。"""
+        async with lock:
+            timeline = session.saved()
+            run_id = uuid4().hex
+            directory = runs / run_id
+            directory.mkdir(parents=True)
+            instructions = directory / "instructions.json"
+            instructions.write_text(timeline.model_dump_json(indent=2) + "\n", encoding="utf-8")
+            result = {**location(timeline), "run_id": run_id, "instructions": str(instructions)}
+            if not (replay or video):
+                return result
+            path = directory / "game.mp4"
+            try:
+                if replay and (not session.synced or session.replay_data is None and not session.recording):
+                    await session.restore(timeline, timeline.branch, timeline.cursor.tick, ctx=ctx)
+                if replay and session.recording:
+                    session.invalidate()
+                    session.live = False
+                    session.recording = False
+                    payload = await connection.call("finishReplay")
+                    data = base64.b64decode(payload["data"], validate=True)
+                    if not data:
+                        raise HostError("宿主返回了空回放。")
+                    session.replay_data = data
+                    session.synced = True
+                if replay:
+                    if session.replay_data is None:
+                        raise HostError("当前没有可导出的原版回放。")
+                    target = directory / "game.replay"
+                    target.write_bytes(session.replay_data)
+                    result["replay"] = str(target)
+                    # 原版回放可能受随机状态影响，独立报告检查点分歧。
+                    try:
+                        await session.restore(timeline, timeline.branch, timeline.cursor.tick, ctx=ctx, native_replay=True)
+                        result["replay_verified"] = True
+                    except HostError as error:
+                        result["replay_verified"] = False
+                        result["replay_error"] = str(error)
+                if video:
+                    with VideoRecorder(path, timeline.start.tick_rate / video_stride) as recorder:
+                        await session.restore(
+                            timeline, timeline.branch, timeline.cursor.tick,
+                            recorder, video_stride, ctx,
+                        )
+                    result["video"] = str(path)
+                    result["video_frames"] = recorder.frames
+            except Exception as error:
+                raise HostError(f"指令清单已保存，run_id={run_id}。媒体导出失败：{error}") from error
+            return result
+
+    @mcp.tool()
+    async def rw_import(run_id: RunId, ctx: Context) -> dict:
+        """从输出目录中的 run_id/instructions.json 复刻指令，核对当前分支到游标为止的检查点。"""
+        async with lock:
+            path = (runs / run_id / "instructions.json").resolve()
+            if path.parent != runs / run_id:
+                raise ValueError("指令清单必须位于指定的输出目录。")
+            with path.open("rb") as source:
+                data = source.read(MAX_IMPORT_BYTES + 1)
+            if len(data) > MAX_IMPORT_BYTES:
+                raise ValueError("指令清单超过 64 MiB。")
+            timeline = Timeline.model_validate_json(data)
+            return location(await session.restore(timeline, timeline.branch, timeline.cursor.tick, ctx=ctx))
+
+    @mcp.tool()
+    async def rw_release() -> dict:
+        """归还实体玩家控制。时间线可导出，或用 rw_seek 重新接管。"""
+        async with lock:
+            session.invalidate()
+            await connection.close()
+            return {"released": True}
+
+    @mcp.prompt()
+    def rw_player(objective: str) -> str:
+        """给视觉模型加载玩家操作约定和本局目标。"""
+        return f"{INSTRUCTIONS}\n\n本局目标\n{objective}"
+
+    return mcp
+
+
+def main() -> None:
+    """通过 stdio 运行 MCP，日志由 MCP 发给调用客户端。"""
+    create_server().run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
