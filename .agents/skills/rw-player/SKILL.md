@@ -25,4 +25,4 @@ description: 用 Rusted Warfare AI MCP 和视觉输入操作 PC 本地对局。�
 - `frame_id` 一次有效。操作、推进或回退后重新观察，核对选中单位、`order`、`progress`、资金和队列。操作失败先查状态，避免重复付费。
 - 本地每秒 60 tick。用 `rw_advance` 推进 1–600 tick。遭遇敌军时缩短间隔，建设时按队列推进。需要改打法就用 `rw_seek` 回到已记录的 tick，继续输入会生成分支。记录分支名及 `branch_ends`。
 - 生存优先占矿，在来袭路线布防并修理，按 `wave` 和指挥中心 `hp` 验收。遭遇战先发展经济和生产，侦察后集中火力清掉工厂和建造者。持续观察、操作和推进，直到目标达成或终局。报告真实 `outcome`、tick、波次或基地血量。
-- 按目标调用 `rw_export`。长局可设 `video_stride=60`，仅清单用 `replay=false, video=false`。报告 `run_id`、输出路径、`replay_verified` 及任何 `replay_error`。需要复刻时用 `rw_import` 传 `run_id` 核对 `digest`。结束后 `rw_release`。
+- 按目标调用 `rw_export`。用户要原版回放时传 `{"replay":true,"video":false}`，交付 `replay` 指向的 `.replay` 文件，说明放入原版 PC 游戏目录 `replays/` 后从「多人游戏 → Watch Replay」打开。长局可设 `video_stride=60`，仅清单用 `replay=false, video=false`。报告 `run_id`、输出路径、`replay_verified` 及任何 `replay_error`。需要复刻时用 `rw_import` 传 `run_id` 核对 `digest`。结束后 `rw_release`。

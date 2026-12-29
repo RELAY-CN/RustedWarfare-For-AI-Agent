@@ -99,6 +99,11 @@ async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
         assert end["digest"] == (await call("rw_seek", tick=end["tick"]))["digest"]
         exported = await call("rw_export", video_stride=10)
         assert exported["replay_verified"], exported
+        replay = Path(exported["replay"])
+        assert ".replay" == replay.suffix
+        with replay.open("rb") as stream:
+            header = b"\x00\x13rustedWarfareReplay"
+            assert header == stream.read(len(header))
         assert Path(exported["video"]).stat().st_size > 0
         assert end["digest"] == (await call("rw_import", run_id=exported["run_id"]))["digest"]
         assert (await call("rw_release"))["released"]

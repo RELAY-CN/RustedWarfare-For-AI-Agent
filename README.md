@@ -107,6 +107,10 @@ PC 1.15 中 `gunShip` 价格 800，射程 140。对 `c_tank` 返回 `matchup.can
 - `game.replay` 使用 PC 原版录制器的文件格式与扩展名，传输上限 23 MiB。`replay_verified` 表示当前宿主重放时的原版校验及记录点摘要是否一致。胜负取自实局。遇到差异请查看 `replay_error`。仅导出回放后可用 `rw_seek` 恢复操作。
 - `game.mp4` 从指令重演采集，默认每 4 tick 一帧（15 fps）。`video_stride` 可取 1–60，长局设为 60 可降低编码量。媒体失败时先前保存的清单仍可按错误消息中的编号取回。
 
+### 在原版 PC 游戏中观看
+
+调用 `rw_export` 并传入 `{"replay":true,"video":false}`，从返回的 `replay` 路径取出 `game.replay`。可改成 `AI-Fire-Bridge.replay` 等便于识别的文件名，保留 `.replay` 后缀。把文件复制到原版游戏安装目录的 `replays/` 下，打开「多人游戏 → Watch Replay」并选择该文件。分享时请确保对方使用相同版本、地图和模组。
+
 ## 验证范围
 
 运行 `.venv/Scripts/python.exe -m pytest -q` 以真实 stdio 子进程和测试宿主核对工具、分支、断线恢复、失步检测、清单和视频。桌面端通过 Framework 取得 `GameClient`、`GameContent` 和 `FrameCapture`，PC 1.15 引擎适配集中在 `desktop/src`。单步检查模拟计数器，暂停绘制时检查 tick 保持一致。
@@ -118,4 +122,4 @@ $env:RW_TEST_PC = '1'
 .venv/Scripts/python.exe -m pytest -q tests/test_pc_catalog.py
 ```
 
-实机通过 MCP 与脚本辅助输入，在 Fire Bridge (2p) 难度 -2 对一名电脑于 tick 188875 取得 `victory`，重新导入得到相同摘要 `ea47056`。Surrounded 测试建塔、回退、分支和第 8 波生存。内置无尽生存按波次和基地状态验收。当前入口面向 PC 单机，联网时拒绝帧控制。Android、独立原版播放器和其他模型的自主胜率尚未验证。
+实机通过 MCP 与脚本辅助输入，在 Fire Bridge (2p) 难度 -2 对一名电脑于 tick 188875 取得 `victory`，重新导入得到相同摘要 `ea47056`。Surrounded 测试建塔、回退、分支和第 8 波生存。内置无尽生存按波次和基地状态验收。当前入口面向 PC 单机，联网时拒绝帧控制。独立原版 PC 1.15 客户端已播完 Fire Bridge 与 Surrounded 的短回放。Fire Bridge 样例共 908 tick，原版日志记录 8 条命令，第 608 帧校验一致。Android 和其他模型的自主胜率尚未验证。
