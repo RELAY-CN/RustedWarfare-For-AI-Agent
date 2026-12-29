@@ -5,6 +5,7 @@ import com.corrodinggames.rts.game.i;
 import com.corrodinggames.rts.game.n;
 import com.corrodinggames.rts.game.units.am;
 import com.corrodinggames.rts.game.units.as;
+import com.corrodinggames.rts.game.units.ao;
 import com.corrodinggames.rts.game.units.y;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -70,7 +71,25 @@ final class ModelArena {
         return !unit.ej && !unit.bV && unit.cN == null && unit.bX != null && !unit.t();
     }
 
-    Map<String, Object> snapshot(String outcome, int accepted) {
+    // 只读静态地块成本 d，动态成本会泄露迷雾中的建筑和单位。
+    private Map<String, Object> terrain() {
+        var land = engine.bU.a(ao.b);
+        var build = engine.bU.a(ao.c);
+        var water = engine.bU.a(ao.e);
+        var hover = engine.bU.a(ao.f);
+        var cells = new StringBuilder(land.b * land.c);
+        for (int row = 0; row < land.c; row++) {
+            for (int col = 0; col < land.b; col++) {
+                int index = col * land.c + row;
+                int mask = (land.d[index] == -1 ? 0 : 1) | (build.d[index] == -1 ? 0 : 2)
+                        | (water.d[index] == -1 ? 0 : 4) | (hover.d[index] == -1 ? 0 : 8);
+                cells.append(Character.forDigit(mask, 16));
+            }
+        }
+        return Map.of("cols", land.b, "rows", land.c, "cells", cells.toString());
+    }
+
+    Map<String, Object> snapshot(String outcome, int accepted, boolean includeTerrain) {
         var players = new ArrayList<Map<String, Object>>();
         for (n team : seats) {
             var units = new ArrayList<Map<String, Object>>();
@@ -90,12 +109,25 @@ final class ModelArena {
                 data.put("combat", unit.l() && !unit.bI());
                 if (own && unit instanceof y actor) {
                     data.put("busy", actor.ar() != null);
+                    String role = unit.r().i();
+                    if (role.equals("dropship")) {
+                        for (Object entry : unit.N()) {
+                            var action = actionType(unit::e, entry);
+                            if (action.z().a().equals("109")) data.put("cargo", action.b(unit, true));
+                        }
+                    }
+                    if (role.equals("nukeLauncherC") || role.equals("antiNukeLauncherC")) {
+                        data.put("ammo", unit.cE);
+                    }
                     if (unit.cm >= 1 && (unit.bI() || unit.ak())) {
                         var options = new LinkedHashMap<String, Integer>();
                         int queued = 0;
                         for (Object entry : unit.N()) {
                             var action = actionType(unit::e, entry);
                             if (!action.r(unit) || !action.b(unit)) continue;
+                            if (role.equals("nukeLauncherC") && action.z().a().equals("_1")) {
+                                data.put("canLaunch", action.a(unit, true));
+                            }
                             if (action.i() == null && action.B().a() <= 0) continue;
                             queued += Math.max(0, action.b(unit, true));
                             String key = actionKey(action.i(), action.z().a());
@@ -109,8 +141,10 @@ final class ModelArena {
             }
             players.add(Map.of("team", team.k, "credits", team.o, "units", units));
         }
-        return Map.of("tick", engine.bx, "outcome", outcome, "accepted", accepted, "players", players,
-                "opponents", opponents, "width", engine.bL.i(), "height", engine.bL.j(), "resources", resources);
+        var result = new LinkedHashMap<String, Object>(Map.of("tick", engine.bx, "outcome", outcome, "accepted", accepted, "players", players,
+                "opponents", opponents, "width", engine.bL.i(), "height", engine.bL.j(), "resources", resources));
+        if (includeTerrain) result.put("terrain", terrain());
+        return result;
     }
 
     // 混淆包名与类名冲突，按 UnitSnapshot 的方式推断动作类型。
@@ -147,10 +181,40 @@ final class ModelArena {
             if (!(x >= 0 && x < engine.bL.i() && y >= 0 && y < engine.bL.j())) {
                 throw new IllegalArgumentException("世界坐标越界");
             }
-            if (!kind.equals("produce") && !kind.equals("focus") && (!order.has("x") || !order.has("y"))) {
+            if ((kind.equals("move") || kind.equals("attack") || kind.equals("build") || kind.equals("launch"))
+                    && (!order.has("x") || !order.has("y"))) {
                 throw new IllegalArgumentException("需要提供目标坐标");
             }
             switch (kind) {
+                case "board" -> {
+                    am carrier = targets.get(order.getLong("target"));
+                    if (carrier == null || carrier.bX != actor.bX || !carrier.r().i().equals("dropship")
+                            || !carrier.d(actor, false)) continue;
+                    commands.add(() -> {
+                        var command = engine.cf.a(actor.bX);
+                        command.a(actor);
+                        command.e(carrier);
+                    });
+                }
+                case "unload", "launch" -> {
+                    boolean launch = kind.equals("launch");
+                    if (!actor.r().i().equals(launch ? "nukeLauncherC" : "dropship")) continue;
+                    double range = Math.hypot(x - actor.eo, y - actor.ep);
+                    if (launch && (range < 260 || range > 9999)) continue;
+                    for (Object entry : actor.N()) {
+                        var action = actionType(actor::e, entry);
+                        String id = action.z().a();
+                        if (launch ? !id.equals("_1") : !id.equals("109")) continue;
+                        if (!action.r(actor) || !action.b(actor) || !action.a(actor, true)) continue;
+                        commands.add(() -> {
+                            var command = engine.cf.a(actor.bX);
+                            command.a(actor);
+                            if (launch) command.a(action.z(), new android.graphics.PointF(x, y), null);
+                            else command.a(action.z());
+                        });
+                        break;
+                    }
+                }
                 case "focus" -> {
                     // 下令时按实际控制席位复查视野。am 重载指定攻击目标，y 重载用于选兵。
                     am target = targets.get(order.getLong("target"));
@@ -176,7 +240,7 @@ final class ModelArena {
                         if (!type.equals(key) || !action.r(actor)
                                 || !action.b(actor) || !action.a(actor, true)) continue;
                         if (kind.equals("build") && (action.i() == null || !actor.ak())) continue;
-                        if (kind.equals("produce") && !actor.bI()) continue;
+                        if (kind.equals("produce") && (!actor.bI() || action.i() == null && action.B().a() <= 0)) continue;
                         commands.add(() -> {
                             var command = engine.cf.a(actor.bX);
                             command.a(actor);

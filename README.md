@@ -50,6 +50,10 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 
 进入 PLAYING 后调用 `rw_live_join`。`rw_observe`、`rw_units` 和 `rw_act` 随游戏实时运行。模型可用 `map-model-act` 控制本机席位，联网 `ticks` 必须为 0，禁止暂停、步进、回退和回放。`rw_release` 归还输入控制。每条模型命令填写 `team`、`unit` 和 `kind`。`build`、`produce` 的 `type` 取自本单位 `options`，`build`、`move`、`attack` 使用世界坐标 `x,y`。`focus` 用 `target` 指定当前席位可见的敌军 ID，移动战斗单位可执行。失效、不可见或友方目标会跳过。返回值 `accepted` 统计进入原生命令队列的数量，实际建造结果由后续视野快照确认。
 
+首次观测可传 `terrain=true`，缓存 `terrain.rows`、`cols` 和 `cells`。按行读取每个十六进制字符，位值 1、2、4、8 分别表示陆路、建筑、水路和气垫的静态通行条件。格宽和格高分别为 `width/cols` 和 `height/rows`，实际占地仍由游戏校验。
+
+`board` 由乘员发出，`target` 指向己方 `dropship`。运输机的 `cargo` 增加后用 `move` 飞往陆地，再用 `unload` 卸载。核井和反核井通过 `produce` 选择 `options` 中的 `upgrade:_0` 备弹，`ammo` 为当前库存。核井 `canLaunch` 为真时可用 `launch` 指定世界坐标 `x,y`。反核井由原版自动拦截。
+
 ## 给模型的目标
 
 在支持项目技能的 Codex 中打开本仓，连接上述 MCP，使用 [rw-player 示例 Skill](.agents/skills/rw-player/SKILL.md)。例如：

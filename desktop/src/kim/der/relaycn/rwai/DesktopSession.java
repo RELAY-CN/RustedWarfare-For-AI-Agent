@@ -148,7 +148,7 @@ final class DesktopSession {
                     advance.addChild("inputs", new JsonValue(JsonValue.ValueType.array));
                     step(advance, result);
                 }
-                result.complete(arena.snapshot(outcome(), accepted));
+                result.complete(arena.snapshot(outcome(), accepted, params.getBoolean("terrain", false)));
                 return;
             }
             if (arena != null && !multiplayer) throw new IllegalStateException("模型对局需使用 map-model-act");

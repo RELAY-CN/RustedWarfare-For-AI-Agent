@@ -123,9 +123,12 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
             opened = await client.call_tool("rw_start", dict(scenario_id=scenario, difficulty=3,
                                                               ai_count=9, allied_ai_count=allies))
             assert not opened.isError, opened.content
-            initial = await client.call_tool("map-model-act", {"orders": []})
+            initial = await client.call_tool("map-model-act", {"orders": [], "terrain": True})
             assert not initial.isError, initial.content
             state = initial.structuredContent or json.loads(initial.content[0].text)
+            grid = state["terrain"]
+            assert grid["rows"] * grid["cols"] == len(grid["cells"])
+            assert set(grid["cells"]) <= set("0123456789abcdef")
             assert allies + 1 == len(state["players"])
             assert [3] * (9 - allies) == list(state["opponents"].values())
             orders = []
@@ -135,6 +138,7 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
             reply = await client.call_tool("map-model-act", dict(orders=orders, ticks=600))
             assert not reply.isError, reply.content
             result = reply.structuredContent or json.loads(reply.content[0].text)
+            assert "terrain" not in result
             assert len(orders) == result["accepted"]
             assert 600 == result["tick"]
             assert (await client.call_tool("rw_advance")).isError

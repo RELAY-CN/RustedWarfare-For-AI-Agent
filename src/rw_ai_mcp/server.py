@@ -275,15 +275,15 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
 
     @mcp.tool(name="map-model-act")
     async def model_act(orders: Annotated[list[dict], Field(max_length=512)],
-                        ticks: Annotated[int, Field(ge=0, le=600)] = 0) -> dict:
-        """单机从 rw_start 的第零帧接管同队席位，联网只控制自己且 ticks 必须为零。空数组读取观测。每条命令包含 team、unit、kind（produce/build/attack/move/focus），生产建造填 type，建造、攻击移动和移动填世界坐标 x、y，集火填可见敌军 ID target。"""
+                        ticks: Annotated[int, Field(ge=0, le=600)] = 0, terrain: bool = False) -> dict:
+        """单机从 rw_start 的第零帧接管同队席位，联网只控制自己且 ticks 必须为零。空数组读取观测。每条命令包含 team、unit、kind（produce/build/attack/move/focus），生产建造填 type，建造、攻击移动和移动填世界坐标 x、y，集火填可见敌军 ID target。board 的 target 为己方运输机，unload 由运输机执行，launch 填目标 x、y。terrain 返回逐行十六进制静态地形，位值 1/2/4/8 对应陆地、建筑、水面、气垫。"""
         async with lock:
             if session.multiplayer and ticks:
                 raise HostError("联网对局不能控制帧。")
             if not session.multiplayer and session.timeline is not None:
                 if session.current().cursor.tick or ticks or orders:
                     raise HostError("请在单机开局使用空 orders 和 ticks=0 接管模型。")
-            reply = await connection.call("map-model-act", orders=orders, ticks=ticks)
+            reply = await connection.call("map-model-act", orders=orders, ticks=ticks, terrain=terrain)
             session.observation = None
             if not session.multiplayer:
                 session.timeline = None
