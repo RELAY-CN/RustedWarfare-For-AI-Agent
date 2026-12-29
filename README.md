@@ -4,7 +4,7 @@
 
 ## 接入
 
-使用 Windows、PowerShell 7、Python 3.10+、JDK 25 和 Gradle 9.2.1。准备一份完整的原版 1.15 游戏目录副本，包含 `game-lib.jar`、`libs/` 和素材。游戏会在这个目录读写设置与回放。以下命令从本仓根目录执行，两个源码仓与本仓同级。
+使用 Windows、PowerShell 7、Python 3.10+、JDK 25 和 Gradle 9.2.1。准备一份完整的原版 1.15 游戏目录副本，包含 `game-lib.jar`、`libs/` 和素材。游戏会在这个目录读写设置与回放。以下命令从本仓根目录执行，libGDX 源码仓与本仓同级。Gradle 从 JitPack 解析 libGDX 的 `buildSrc/src/main/kotlin/BuildDependencies.kt` 固定的 Framework API 修订，需包含 `91ffd7f` 的遭遇战人数支持。
 
 - [RustedWarfare-Framework-Api](https://github.com/RELAY-CN/RustedWarfare-Framework-Api) 提供插件、业务客户端和 FrameCapture。
 - [RustedWarfare-For-libGDX](https://github.com/RELAY-CN/RustedWarfare-For-libGDX) 使用 Desktop 主线和含 `ai-agent` 工厂的 MaterialDesign 插件（提交 `32053cf` 或包含该修改的版本）。
@@ -14,8 +14,7 @@ py -3 -m venv .venv
 .venv/Scripts/python.exe -m pip install -e '.[test]'
 $game = 'C:\Games\Rusted Warfare Copy'
 $gdx = (Resolve-Path ..\RustedWarfare-For-libGDX).Path
-gradle -p ..\RustedWarfare-Framework-Api publishToMavenLocal
-gradle -p $gdx :Desktop:bundleGame :UI-Plugin:MaterialDesign:bundleDesktop -PframeworkLocal "-PoriginalDir=$game"
+gradle -p $gdx :Desktop:bundleGame :UI-Plugin:MaterialDesign:bundleDesktop "-PoriginalDir=$game"
 ```
 
 生成随机令牌并复制给 MCP 客户端的本地配置。以后启动时让两个进程使用同一值。宿主只监听 `127.0.0.1`，一次接受一个控制连接。
