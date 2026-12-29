@@ -51,7 +51,7 @@ public final class DesktopMain extends ApplicationAdapter implements Supplier<Ga
     /** 由 Framework 装载的协议提供者在游戏初始化期间交付共有业务客户端。 */
     public static void attach(GameClient client, FrameCapture capture) {
         if (active == null || active.session != null) throw new IllegalStateException("桌面 TAS 启动器状态无效");
-        active.session = new DesktopSession(client, capture, active.game::render);
+        active.session = new DesktopSession(client, capture, active.game);
     }
 
     @Override public void create() {

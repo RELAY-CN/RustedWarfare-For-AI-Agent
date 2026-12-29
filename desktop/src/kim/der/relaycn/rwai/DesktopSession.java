@@ -18,6 +18,8 @@ import kim.der.relaycn.rwframework.ui.GameContentResult;
 import kim.der.relaycn.rwframework.ui.GamePhase;
 import kim.der.relaycn.rwframework.ui.GameEvent;
 import kim.der.relaycn.rwframework.ui.SkirmishOptions;
+import kim.der.relaycn.rwgdx.host.DesktopGameApplication;
+import kim.der.relaycn.rwgdx.host.DesktopMapVideo;
 import kotlin.Unit;
 
 import javax.imageio.ImageIO;
@@ -42,7 +44,9 @@ final class DesktopSession {
     private final GameClient client;
     private final GameContent content;
     private final FrameCapture capture;
-    private final Runnable draw;
+    private final DesktopGameApplication game;
+    private DesktopMapVideo video;
+    private Path videoFile;
     private final Set<Integer> keys = new HashSet<>();
     private final Set<Integer> buttons = new HashSet<>();
     private final i engine = (i) l.B();
@@ -67,11 +71,11 @@ final class DesktopSession {
         return controlled() ? new GameEvent.Notice("AI  ·  Tick " + engine.bx, lastAction) : null;
     }
 
-    DesktopSession(GameClient client, FrameCapture capture, Runnable draw) {
+    DesktopSession(GameClient client, FrameCapture capture, DesktopGameApplication game) {
         this.client = client;
         this.content = (GameContent) client;
         this.capture = capture;
-        this.draw = draw;
+        this.game = game;
     }
 
     boolean controlled() { return player != null; }
@@ -80,7 +84,7 @@ final class DesktopSession {
         if (controlled() && (multiplayer != engine.bX.B || !engine.bG || engine.bH)) {
             release();
         }
-        if (!controlled() || multiplayer) draw.run();
+        if (!controlled() || multiplayer) game.render();
         else if (lastDrawSecond != System.currentTimeMillis() / 1000) {
             // 停表时只刷新墙钟，仍要验证原生暂停没有消费模拟步。
             drawFrame(engine.bx);
@@ -104,6 +108,12 @@ final class DesktopSession {
             }
             if (method.equals("catalog")) {
                 result.complete(UnitSnapshot.catalog(params));
+                return;
+            }
+            // 即使对局在重演中失效，也要能终止编码并释放临时文件。
+            if (method.equals("videoClose")) {
+                closeVideo();
+                result.complete(Map.of());
                 return;
             }
             if (method.equals("start")) {
@@ -157,6 +167,17 @@ final class DesktopSession {
                 case "liveAct" -> result.complete(liveAct(params));
                 case "units" -> result.complete(UnitSnapshot.read(engine, params));
                 case "capture" -> result.complete(captureScreen());
+                case "videoFrame" -> {
+                    if (engine.bx != params.getInt("tick")) throw new IllegalStateException("视频帧与模拟进度不符");
+                    if (video == null) video = game.mapVideo(params.getDouble("fps"), params.getInt("bitrate_kbps"));
+                    video.writeFrame();
+                    result.complete(Map.of("frames", video.getFrames()));
+                }
+                case "videoFinish" -> {
+                    if (video == null) throw new IllegalStateException("没有待导出的视频");
+                    videoFile = video.finish();
+                    result.complete(Map.of("file", videoFile.toString(), "frames", video.getFrames()));
+                }
                 case "finishReplay" -> result.complete(finishReplay());
                 case "playRecording" -> result.complete(playRecording());
                 default -> throw new IllegalArgumentException("未知操作 " + method);
@@ -399,14 +420,14 @@ final class DesktopSession {
 
     private void prepareScreen() {
         // 地形缓存每帧只绘制部分图块，预热时保持在 tick 0，仅采集最后一帧。
-        for (int pass = 0; pass < 16; pass++) draw.run();
+        for (int pass = 0; pass < 16; pass++) game.render();
         drawFrame(0);
     }
 
     private void drawFrame(int tick) {
         lastDrawSecond = System.currentTimeMillis() / 1000;
         frame = capture.request();
-        draw.run();
+        game.render();
         if (!frame.isDone() || engine.bx != tick) throw new IllegalStateException("绘制目标 tick " + tick + "，实际 " + engine.bx);
     }
 
@@ -523,7 +544,20 @@ final class DesktopSession {
         return state();
     }
 
+    private void closeVideo() {
+        try {
+            if (video != null) video.close();
+            if (videoFile != null) Files.deleteIfExists(videoFile);
+        } catch (IOException error) {
+            Gdx.app.error("RW AI", "清理临时视频失败", error);
+        } finally {
+            video = null;
+            videoFile = null;
+        }
+    }
+
     void release() {
+        closeVideo();
         if (!controlled()) return;
         if (arena != null) {
             arena.release();

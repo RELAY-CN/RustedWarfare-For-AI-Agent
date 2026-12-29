@@ -8,7 +8,6 @@ import re
 import sys
 from pathlib import Path
 
-import imageio_ffmpeg
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -22,7 +21,10 @@ REPLAY_BYTES = b"test-host-replay-payload"
 
 
 class FakeGameHost:
-    def __init__(self) -> None:
+    def __init__(self, directory: Path) -> None:
+        self.video = directory / "host.mp4"
+        self.samples = []
+        self.fail_video = False
         self.tick = 0
         self.received_inputs: list[dict] = []
         self.fail_next_input_type: str | None = None
@@ -139,6 +141,20 @@ class FakeGameHost:
             ], "scope": params["scope"]}
         if method == "capture":
             return {"tick": self.tick, "width": 128, "height": 96, "png": self.png}
+        if method == "videoFrame":
+            if self.fail_video:
+                raise ValueError("编码失败")
+            assert self.tick == params["tick"]
+            self.samples.append(params)
+            return {"frames": len(self.samples)}
+        if method == "videoFinish":
+            self.last_samples = self.samples.copy()
+            self.video.write_bytes(b"host-video")
+            return {"file": str(self.video), "frames": len(self.samples)}
+        if method == "videoClose":
+            self.video.unlink(missing_ok=True)
+            self.samples.clear()
+            return {}
         if method == "finishReplay":
             self.recorded = self.events
             return {"data": base64.b64encode(REPLAY_BYTES).decode("ascii")}
@@ -179,7 +195,7 @@ def test_start_defaults_support_timelines_without_team_fields() -> None:
 
 @pytest.mark.asyncio
 async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -> None:
-    host = FakeGameHost()
+    host = FakeGameHost(tmp_path)
     server = await asyncio.start_server(host.handle, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     source_root = Path(__file__).resolve().parents[1]
@@ -291,21 +307,26 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                     "replay": True,
                     "video": True,
                     "video_stride": 2,
+                    "video_bitrate_kbps": 300,
                 }))
                 assert [
-                    "finishReplay", "playRecording", "step", "step", "step", "start", "capture", "step", "step",
-                    "capture", "step", "capture", "step", "capture",
+                    "finishReplay", "playRecording", "step", "step", "step", "start", "videoFrame", "step", "step",
+                    "videoFrame", "step", "videoFrame", "step", "videoFrame", "videoFinish", "videoClose",
                 ] == host.methods, host.methods
                 assert exported["replay_verified"]
                 assert input_count + 2 == len(host.received_inputs)
                 assert Path(exported["instructions"]).is_file()
                 assert Path(exported["replay"]).read_bytes() == REPLAY_BYTES
                 assert exported["video_frames"] == 4
-                frames = imageio_ffmpeg.read_frames(exported["video"])
-                metadata = next(frames)
-                assert metadata["size"] == (128, 96)
-                assert len(next(frames)) == 128 * 96 * 3
-                frames.close()
+                assert b"host-video" == Path(exported["video"]).read_bytes()
+                assert not host.video.exists()
+                assert [dict(tick=t, fps=30, bitrate_kbps=300) for t in (0, 2, 4, 5)] == host.last_samples
+                assert (await client.call_tool("rw_export", {"video_bitrate_kbps": 0})).isError
+                host.fail_video = True
+                failure = await client.call_tool("rw_export", {"replay": False})
+                assert failure.isError and "编码失败" in text_content(failure)
+                assert "videoClose" == host.methods[-1]
+                host.fail_video = False
 
                 host.diverge = True
                 divergent = structured(await client.call_tool("rw_export", {"video_stride": 2}))

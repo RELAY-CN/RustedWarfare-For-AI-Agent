@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import os
+import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
@@ -17,7 +18,6 @@ from .capture import model_png, open_frame
 from .inputs import Action, GameInput, input_batches
 from .timeline import MAX_STEP, ComputerOrder, Segment, Start, State, Timeline
 from .transport import GameConnection, HostError
-from .video import VideoRecorder
 
 INSTRUCTIONS = """
 你通过这组工具以玩家视角操作《铁锈战争》的本地对局。先用 rw_maps 查地图 ID，随后用 rw_start 开局。
@@ -152,7 +152,7 @@ class Session:
 
     async def restore(
         self, timeline: Timeline, branch: str, tick: int,
-        recorder: VideoRecorder | None = None, stride: int = 1, ctx: Context | None = None,
+        bitrate_kbps: int | None = None, stride: int = 1, ctx: Context | None = None,
         native_replay: bool = False,
     ) -> Timeline:
         """从输入或原版回放恢复目标分支，可按固定 tick 间隔采样。"""
@@ -179,8 +179,9 @@ class Session:
             state = initial.state
         if state != timeline.start.state:
             raise HostError(f"回放开局与指令清单不一致，tick={state.tick}。")
-        if recorder is not None:
-            recorder.write(await self.frame(timeline.start, state))
+        encoding = dict(fps=timeline.start.tick_rate / stride, bitrate_kbps=bitrate_kbps)
+        if bitrate_kbps is not None:
+            await self.host.call("videoFrame", tick=state.tick, **encoding)
         next_report = MAX_STEP
         for segment in timeline.branches[branch]:
             if state.tick >= tick:
@@ -188,7 +189,7 @@ class Session:
             endpoint = min(tick, segment.state.tick)
             inputs = segment.inputs
             while state.tick < endpoint:
-                stop = endpoint if recorder is None else min(endpoint, (state.tick // stride + 1) * stride)
+                stop = endpoint if bitrate_kbps is None else min(endpoint, (state.tick // stride + 1) * stride)
                 intent = segment.intent if not native_replay or segment.inputs else ""
                 step = await self.step(
                     state, stop - state.tick, [] if native_replay else inputs, intent,
@@ -198,8 +199,8 @@ class Session:
                 inputs = []
                 if state.tick != stop:
                     raise HostError(f"重演在 tick {state.tick} 提前结束，目标为 {stop}。")
-                if recorder is not None and (state.tick % stride == 0 or state.tick == tick):
-                    recorder.write(await self.frame(timeline.start, state))
+                if bitrate_kbps is not None and (state.tick % stride == 0 or state.tick == tick):
+                    await self.host.call("videoFrame", tick=state.tick, **encoding)
                 if ctx is not None and state.tick >= next_report:
                     await ctx.report_progress(state.tick, tick, "重演游戏时间线")
                     next_report = state.tick + MAX_STEP
@@ -437,8 +438,9 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
     async def rw_export(
         ctx: Context, replay: bool = True, video: bool = True,
         video_stride: Annotated[int, Field(ge=1, le=60)] = 4,
+        video_bitrate_kbps: Annotated[int, Field(ge=100, le=20000)] = 1500,
     ) -> dict:
-        """保存全部分支的指令清单，并可将当前分支重演为原版 .replay 和静音 MP4。"""
+        """保存全部分支的指令清单，并可将当前分支重演为原版 .replay 和全地图静音 MP4。video_bitrate_kbps 限制 H.264 码率，调低可缩小文件。"""
         async with lock:
             if session.multiplayer:
                 raise HostError("联网对局不能导出单机时间线。")
@@ -479,13 +481,23 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
                         result["replay_verified"] = False
                         result["replay_error"] = str(error)
                 if video:
-                    with VideoRecorder(path, timeline.start.tick_rate / video_stride) as recorder:
+                    temporary = path.with_suffix(".part.mp4")
+                    try:
                         await session.restore(
                             timeline, timeline.branch, timeline.cursor.tick,
-                            recorder, video_stride, ctx,
+                            video_bitrate_kbps, video_stride, ctx,
                         )
-                    result["video"] = str(path)
-                    result["video_frames"] = recorder.frames
+                        media = await connection.call("videoFinish")
+                        # 两端在同一台机器上，流式复制避免大文件经过 JSON 和 Base64。
+                        shutil.copyfile(media["file"], temporary)
+                        if not temporary.stat().st_size:
+                            raise HostError("宿主返回了空视频。")
+                        temporary.replace(path)
+                        result.update(video=str(path), video_frames=media["frames"],
+                                      video_bitrate_kbps=video_bitrate_kbps)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                        await connection.call("videoClose")
             except Exception as error:
                 raise HostError(f"指令清单已保存，run_id={run_id}。媒体导出失败：{error}") from error
             return result

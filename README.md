@@ -4,10 +4,10 @@
 
 ## 接入
 
-使用 Windows、PowerShell 7、Python 3.10+、JDK 25 和 Gradle 9.2.1。准备一份完整的原版 1.15 游戏目录副本，包含 `game-lib.jar`、`libs/` 和素材。游戏会在这个目录读写设置与回放。以下命令从本仓根目录执行，libGDX 源码仓与本仓同级。Gradle 从 JitPack 解析 libGDX 的 `buildSrc/src/main/kotlin/BuildDependencies.kt` 固定的 Framework API 修订，需包含 `91ffd7f` 的遭遇战人数支持。
+使用 Windows、PowerShell 7、Python 3.10+、JDK 25 和 Gradle 9.2.1。准备一份完整的原版 1.15 游戏目录副本，包含 `game-lib.jar`、`libs/` 和素材。游戏会在这个目录读写设置与回放。以下命令从本仓根目录执行，libGDX 源码仓与本仓同级。Gradle 从 JitPack 解析 libGDX 的 `buildSrc/src/main/kotlin/BuildDependencies.kt` 固定的 Framework API 修订，实测修订为 `39fed5bdd5`，包含 `91ffd7f` 的遭遇战人数支持。
 
 - [RustedWarfare-Framework-Api](https://github.com/RELAY-CN/RustedWarfare-Framework-Api) 提供插件、业务客户端和 FrameCapture。
-- [RustedWarfare-For-libGDX](https://github.com/RELAY-CN/RustedWarfare-For-libGDX) 使用 Desktop 主线和含 `ai-agent` 工厂的 MaterialDesign 插件（提交 `32053cf` 或包含该修改的版本）。
+- [RustedWarfare-For-libGDX](https://github.com/RELAY-CN/RustedWarfare-For-libGDX) 使用含全地图导出的 Desktop 和含 `ai-agent` 工厂的 MaterialDesign 插件（提交 `6fcf657` 或包含该修改的版本）。
 
 ```powershell
 py -3 -m venv .venv
@@ -108,7 +108,13 @@ PC 1.15 中 `gunShip` 价格 800，射程 140。对 `c_tank` 返回 `matchup.can
 
 - `instructions.json` 记录输入、操作意图、电脑实际命令、时间线分支和检查点。导入上限 64 MiB。跨机器复刻时复制整个编号目录。
 - `game.replay` 使用 PC 原版录制器的文件格式与扩展名，传输上限 23 MiB。`replay_verified` 表示当前宿主重放时的原版校验及记录点摘要是否一致。胜负取自实局。遇到差异请查看 `replay_error`。仅导出回放后可用 `rw_seek` 恢复操作。
-- `game.mp4` 从指令重演采集，默认每 4 tick 一帧（15 fps）。`video_stride` 可取 1–60，长局设为 60 可降低编码量。媒体失败时先前保存的清单仍可按错误消息中的编号取回。
+- `game.mp4` 由 libGDX Desktop 重演时按整张地图取景，包含双方单位及顶部操作和时间提示。玩家观测仍受迷雾限制。视频为静音 H.264，默认每 4 tick 一帧（15 fps）。`video_stride` 可取 1–60，`video_bitrate_kbps` 可取 100–20000，默认上限 1500 kbps。实际平均码率随画面变化。媒体失败时可用错误中的编号取回。
+
+小体积分享可调用 `rw_export` 并传入下列参数，每秒采样 5 帧。`desktop/run.ps1` 默认从本仓 `.venv` 定位 FFmpeg，也可以在启动游戏前将 `RW_FFMPEG` 设为支持 `libx264` 的可执行文件路径。
+
+```json
+{"replay":true,"video":true,"video_stride":12,"video_bitrate_kbps":300}
+```
 
 ### 在原版 PC 游戏中观看
 
@@ -116,9 +122,9 @@ PC 1.15 中 `gunShip` 价格 800，射程 140。对 `c_tank` 返回 `matchup.can
 
 ## 验证范围
 
-运行 `.venv/Scripts/python.exe -m pytest -q` 以真实 stdio 子进程和测试宿主核对工具、分支、断线恢复、失步检测、清单和视频。桌面端通过 Framework 取得 `GameClient`、`GameContent` 和 `FrameCapture`，PC 1.15 引擎适配集中在 `desktop/src`。单步检查模拟计数器，暂停绘制时检查 tick 保持一致。
+运行 `.venv/Scripts/python.exe -m pytest -q` 以真实 stdio 子进程和测试宿主核对工具、分支、断线恢复、失步检测、清单、视频采样请求和失败清理。桌面端通过 Framework 取得 `GameClient`、`GameContent` 和 `FrameCapture`，PC 1.15 引擎适配集中在 `desktop/src`。单步检查模拟计数器，暂停绘制时检查 tick 保持一致。
 
-要在独占的原版 PC 宿主上重跑图鉴与输入测试，在已配置同一 `RW_AGENT_TOKEN` 和端口的 PowerShell 中执行以下命令。测试会开新局并替换当前对局，逐页核对图鉴、选择并移动建造者，再验证回退、原版回放、视频与清单导入。
+要在独占的原版 PC 宿主上重跑图鉴与输入测试，在已配置同一 `RW_AGENT_TOKEN` 和端口的 PowerShell 中执行以下命令。测试会开新局并替换当前对局，逐页核对图鉴、选择并移动建造者，再验证回退、原版回放、H.264 解码帧数、导出前后的玩家视角与清单导入。
 
 ```powershell
 $env:RW_TEST_PC = '1'

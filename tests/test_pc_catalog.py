@@ -6,6 +6,7 @@ import re
 import sys
 from pathlib import Path
 
+import imageio_ffmpeg
 import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -104,7 +105,12 @@ async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
         with replay.open("rb") as stream:
             header = b"\x00\x13rustedWarfareReplay"
             assert header == stream.read(len(header))
-        assert Path(exported["video"]).stat().st_size > 0
+        frames = imageio_ffmpeg.read_frames(exported["video"])
+        metadata = next(frames)
+        assert "h264" == metadata["codec"]
+        assert 6 == metadata["fps"]
+        assert 1 + (end["tick"] + 9) // 10 == exported["video_frames"] == sum(1 for _ in frames)
+        assert moved == await call("rw_units", scope="own")
         assert end["digest"] == (await call("rw_import", run_id=exported["run_id"]))["digest"]
         assert (await call("rw_release"))["released"]
 
