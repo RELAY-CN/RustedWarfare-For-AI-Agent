@@ -84,7 +84,8 @@ final class LoopbackServer implements AutoCloseable {
                     if (!(cause instanceof IllegalArgumentException || cause instanceof IllegalStateException)) {
                         cause.printStackTrace(System.err);
                     }
-                    reply = Map.of("id", id, "error", cause.getMessage() == null ? cause.toString() : cause.getMessage());
+                    reply = Map.of("id", id, "error", cause.getMessage() == null ? cause.toString() : cause.getMessage(),
+                            "unchanged", cause instanceof DesktopSession.StartRejected);
                 } catch (TimeoutException failure) {
                     result.cancel(false);
                     throw new SocketTimeoutException("等待游戏帧超时");

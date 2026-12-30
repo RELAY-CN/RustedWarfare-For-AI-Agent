@@ -13,6 +13,10 @@ class HostError(RuntimeError):
     """游戏宿主拒绝请求。"""
 
 
+class RequestRejected(HostError):
+    """宿主确认请求在改变对局前就已被拒绝。"""
+
+
 class GameConnection:
     """使用 JSON 行协议，请求完成前不发送下一条请求。"""
 
@@ -59,7 +63,8 @@ class GameConnection:
                 if not isinstance(reply, dict) or reply.get("id") != request_id:
                     raise ValueError("游戏返回了错误的请求 ID")
                 if "error" in reply:
-                    raise HostError(f"{method}：{reply['error']}")
+                    error = RequestRejected if reply.get("unchanged") is True else HostError
+                    raise error(f"{method}：{reply['error']}")
                 return reply["result"]
             except asyncio.CancelledError:
                 await self.close()

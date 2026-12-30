@@ -129,8 +129,7 @@ final class DesktopSession {
             }
             if (method.equals("start")) {
                 if (multiplayer || engine.bX.B) throw new IllegalStateException("不能通过 rw_start 重置联网对局");
-                start(params.getString("scenario_id"), params.getInt("difficulty"), params.getInt("ai_count", 1),
-                        params.getInt("allied_ai_count", 0), params.getBoolean("teamed_up", true), result);
+                start(params, result);
                 return;
             }
             if (method.equals("map-model-room")) {
@@ -258,10 +257,21 @@ final class DesktopSession {
                 "width", Gdx.graphics.getWidth(), "height", Gdx.graphics.getHeight(), "outcome", outcome()));
     }
 
-    private void start(String id, int difficulty, int aiCount, int alliedAiCount, boolean teamedUp,
-            CompletableFuture<Object> result) {
+    static final class StartRejected extends IllegalArgumentException {
+        StartRejected(IllegalArgumentException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
+    private GameContentRequest.StartScenario startRequest(JsonValue params) {
+        String id = params.getString("scenario_id");
+        int difficulty = params.getInt("difficulty");
+        int aiCount = params.getInt("ai_count", 1);
+        int alliedAiCount = params.getInt("allied_ai_count", 0);
+        boolean teamedUp = params.getBoolean("teamed_up", true);
         var scenario = content.content().getScenarios().stream().filter(map -> map.getId().equals(id))
                 .findFirst().orElseThrow(() -> new IllegalArgumentException("找不到地图 " + id));
+        if (scenario.getUnavailableReason() != null) throw new IllegalArgumentException(scenario.getUnavailableReason());
         if (scenario.getKind().name().equals("SANDBOX") || difficulty < -2 || difficulty > 3) {
             throw new IllegalArgumentException("地图类型或难度无效");
         }
@@ -272,7 +282,17 @@ final class DesktopSession {
         if (options != null && aiCount + 1 > com.corrodinggames.rts.appFramework.c.a(scenario.getMapId())) {
             throw new IllegalArgumentException("AI 数量超过地图出生点数量");
         }
-        var request = new GameContentRequest.StartScenario(id, difficulty, options);
+        return new GameContentRequest.StartScenario(id, difficulty, options);
+    }
+
+    private void start(JsonValue params, CompletableFuture<Object> result) {
+        GameContentRequest.StartScenario request;
+        try {
+            request = startRequest(params);
+        } catch (IllegalArgumentException rejected) {
+            // 仅参数预检失败能保证旧局、录制和当前截图均未被替换。
+            throw new StartRejected(rejected);
+        }
         release();
         if (client.snapshot().getPhase() == GamePhase.MENU) load(request, result);
         else client.submit(new GameCommand.LeaveGame(), response -> {

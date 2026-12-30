@@ -19,24 +19,29 @@ class State(InputModel):
     outcome: Literal["playing", "victory", "defeat", "draw"]
 
 
-class Start(InputModel):
+class Teams(InputModel):
+    """开局前和读入旧清单时共用的队伍约束。"""
+
+    ai_count: Annotated[int, Field(ge=1, le=9)] = 1
+    allied_ai_count: Annotated[int, Field(ge=0, le=4)] = 0
+    teamed_up: bool = True
+
+    @model_validator(mode="after")
+    def check_skirmish_options(self) -> "Teams":
+        """确保遭遇战人数和队伍配置可被后续重演。"""
+        if self.allied_ai_count > self.ai_count or not self.teamed_up and self.allied_ai_count:
+            raise ValueError("AI 盟友数量或队伍模式无效")
+        return self
+
+
+class Start(Teams):
     """可重新载入的开局身份和固定步长。"""
 
     anchor: Annotated[str, Field(min_length=1)]
     width: Dimension
     height: Dimension
     tick_rate: Annotated[int, Field(ge=1, le=240)]
-    ai_count: Annotated[int, Field(ge=1, le=9)] = 1
-    allied_ai_count: Annotated[int, Field(ge=0, le=4)] = 0
-    teamed_up: bool = True
     state: State
-
-    @model_validator(mode="after")
-    def check_skirmish_options(self) -> "Start":
-        """确保遭遇战人数和队伍配置可被后续重演。"""
-        if self.allied_ai_count > self.ai_count or not self.teamed_up and self.allied_ai_count:
-            raise ValueError("AI 盟友数量或队伍模式无效")
-        return self
 
 
 class ComputerOrder(InputModel):

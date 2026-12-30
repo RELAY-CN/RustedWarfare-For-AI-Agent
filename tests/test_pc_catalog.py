@@ -73,6 +73,14 @@ async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
         frame_id = re.search(r"frame_id=([0-9a-f]{32})", frame.content[0].text)[1]
         before = await call("rw_units", scope="own")
         assert 0 == start["tick"] == before["tick"]
+        # 被拒绝的开局尚未替换对局，刚观察过的画面仍然可用。
+        for invalid in (
+            {"scenario_id": "missing"},
+            {"scenario_id": start["scenario_id"], "ai_count": 2},
+            {"scenario_id": "SKIRMISH:maps/skirmish/[p2]Fire Bridge (2p) [by uber].tmx", "ai_count": 2},
+        ):
+            assert (await client.call_tool("rw_start", invalid)).isError
+            assert before == await call("rw_units", scope="own")
         loaded = await catalog()
         # 预览样本所在地形会改变速度，以及潜艇对处于水面上的坦克的攻击许可。
         assert types.keys() == loaded.keys()

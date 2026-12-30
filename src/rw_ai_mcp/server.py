@@ -16,8 +16,8 @@ from pydantic import Field
 
 from .capture import model_png, open_frame
 from .inputs import Action, GameInput, input_batches
-from .timeline import MAX_STEP, ComputerOrder, Segment, Start, State, Timeline
-from .transport import GameConnection, HostError
+from .timeline import MAX_STEP, ComputerOrder, Segment, Start, State, Teams, Timeline
+from .transport import GameConnection, HostError, RequestRejected
 
 INSTRUCTIONS = """
 你通过这组工具以玩家视角操作《铁锈战争》的本地对局。先用 rw_maps 查地图 ID，随后用 rw_start 开局。
@@ -72,21 +72,30 @@ class Session:
         self.synced = False
         self.observation = None
 
-    async def start(
-        self, scenario_id: str, difficulty: int, ai_count: int = 1,
-        allied_ai_count: int = 0, teamed_up: bool = True,
-    ) -> Timeline:
-        """取得已暂停的 tick 0 对局。"""
+    async def _load(self, scenario_id: str, difficulty: int, teams: Teams) -> Start:
+        # 地图、出生点等由宿主校验。只有明确在换局前拒绝，旧画面和控制权才仍然有效。
+        try:
+            reply = await self.host.call(
+                "start", scenario_id=scenario_id, difficulty=difficulty, ai_count=teams.ai_count,
+                allied_ai_count=teams.allied_ai_count, teamed_up=teams.teamed_up,
+            )
+        except RequestRejected:
+            raise
+        except (HostError, ConnectionError, asyncio.CancelledError):
+            self.invalidate()
+            raise
         self.invalidate()
-        self.multiplayer = False
-        self.live_dimensions = None
-        initial = Start.model_validate(await self.host.call(
-            "start", scenario_id=scenario_id, difficulty=difficulty, ai_count=ai_count,
-            allied_ai_count=allied_ai_count, teamed_up=teamed_up,
-        ))
+        initial = Start.model_validate(reply)
+        if any(getattr(initial, field) != getattr(teams, field) for field in Teams.model_fields):
+            raise HostError("宿主实际队伍配置与请求不一致，请检查游戏插件版本。")
         self.recording = True
         self.live = True
         self.replay_data = None
+        return initial
+
+    async def start(self, scenario_id: str, difficulty: int, teams: Teams) -> Timeline:
+        """取得已暂停的 tick 0 对局。"""
+        initial = await self._load(scenario_id, difficulty, teams)
         self.timeline = Timeline(
             scenario_id=scenario_id, difficulty=difficulty, start=initial,
             branches={"main": []}, branch="main", cursor=initial.state,
@@ -160,22 +169,15 @@ class Session:
             raise ValueError(f"找不到分支 {branch!r}。")
         if not 0 <= tick <= timeline.tip(branch):
             raise ValueError(f"tick 必须位于 0 到 {timeline.tip(branch)}。")
-        self.invalidate()
         if native_replay:
+            self.invalidate()
             state = State.model_validate(await self.host.call("playRecording"))
             self.recording = False
             self.live = False
         else:
-            initial = Start.model_validate(await self.host.call(
-                "start", scenario_id=timeline.scenario_id, difficulty=timeline.difficulty,
-                ai_count=timeline.start.ai_count, allied_ai_count=timeline.start.allied_ai_count,
-                teamed_up=timeline.start.teamed_up,
-            ))
+            initial = await self._load(timeline.scenario_id, timeline.difficulty, timeline.start)
             if initial != timeline.start:
                 raise HostError("开局状态与指令清单不一致。请核对游戏、地图、难度及逻辑分辨率。")
-            self.recording = True
-            self.live = True
-            self.replay_data = None
             state = initial.state
         if state != timeline.start.state:
             raise HostError(f"回放开局与指令清单不一致，tick={state.tick}。")
@@ -262,7 +264,8 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
         async with lock:
             if session.multiplayer:
                 raise HostError("请先调用 rw_release，再开始新的本地对局。")
-            return location(await session.start(scenario_id, difficulty, ai_count, allied_ai_count, teamed_up))
+            teams = Teams(ai_count=ai_count, allied_ai_count=allied_ai_count, teamed_up=teamed_up)
+            return location(await session.start(scenario_id, difficulty, teams))
 
     @mcp.tool(name="map-model-room")
     async def model_room(action: Literal["host", "join", "start", "status"],

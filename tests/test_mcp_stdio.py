@@ -35,6 +35,7 @@ class FakeGameHost:
         self.replaying = False
         self.diverge = False
         self.start_params: dict | None = None
+        self.ignore_teams = False
         self.multiplayer = False
         self.png = self._png()
 
@@ -56,6 +57,8 @@ class FakeGameHost:
                 request = json.loads(line)
                 if request.get("token") != TOKEN:
                     response = {"id": request.get("id"), "error": "invalid token"}
+                elif request["method"] == "start" and request["params"]["scenario_id"] == "missing":
+                    response = {"id": request["id"], "error": "找不到地图", "unchanged": True}
                 else:
                     try:
                         response = {"id": request["id"], "result": self.dispatch(request)}
@@ -88,6 +91,10 @@ class FakeGameHost:
             self.replaying = False
             self.multiplayer = False
             self.events = []
+            if params["scenario_id"] == "broken":
+                raise ValueError("载入失败")
+            if self.ignore_teams:
+                params = {}
             return {
                 "anchor": "local-survival-v1",
                 "width": 128,
@@ -253,6 +260,13 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                     "teamed_up": True,
                 }
                 assert (large_teams["ai_count"], large_teams["allied_ai_count"]) == (9, 4)
+                host.methods.clear()
+                for options in ({"allied_ai_count": 2}, {"teamed_up": False, "allied_ai_count": 1}):
+                    assert (await client.call_tool("rw_start", {
+                        "scenario_id": large_teams["scenario_id"], **options,
+                    })).isError
+                assert not host.methods
+                assert 0 == structured(await client.call_tool("rw_units"))["tick"]
                 assert (await client.call_tool("map-model-act", {"orders": [], "ticks": 1})).isError
                 assert 0 == structured(await client.call_tool("map-model-act", {"orders": []}))["tick"]
                 assert 300 == structured(await client.call_tool("map-model-act", {"orders": [], "ticks": 300}))["tick"]
@@ -286,6 +300,12 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 assert stale.isError
                 advanced = structured(await client.call_tool("rw_advance", {"ticks": 3}))
                 assert (advanced["tick"], advanced["advanced_ticks"]) == (5, 3)
+                assert (await client.call_tool("rw_start", {"scenario_id": "missing"})).isError
+                assert 5 == structured(await client.call_tool("rw_units"))["tick"]
+                assert (await client.call_tool("rw_start", {"scenario_id": "broken"})).isError
+                assert (await client.call_tool("rw_advance")).isError
+                recovered = structured(await client.call_tool("rw_seek", {"tick": 5}))
+                assert advanced["digest"] == recovered["digest"]
 
                 rewound = structured(await client.call_tool("rw_seek", {"tick": 2}))
                 assert rewound["tick"] == 2
@@ -387,6 +407,12 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 assert ["joinLive", "capture", "units", "liveAct", "liveAct"] == host.methods
                 release = structured(await client.call_tool("rw_release"))
                 assert release == {"released": True}
+                host.ignore_teams = True
+                changed = await client.call_tool("rw_start", {
+                    "scenario_id": large_teams["scenario_id"], "ai_count": 9, "allied_ai_count": 4,
+                })
+                assert changed.isError and "队伍" in text_content(changed)
+                assert (await client.call_tool("rw_advance")).isError
     finally:
         server.close()
         await server.wait_closed()
