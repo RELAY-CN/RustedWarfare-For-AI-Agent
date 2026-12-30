@@ -103,7 +103,9 @@ final class ModelArena {
                 data.put("type", unit.r().i());
                 data.put("x", unit.eo);
                 data.put("y", unit.ep);
-                data.put("hp", unit.cu);
+                UnitSnapshot.vitality(data, unit);
+                UnitSnapshot.combatStats(data, unit);
+                data.put("touching_water", unit.cH());
                 data.put("progress", unit.cm);
                 data.put("building", unit.bI());
                 data.put("combat", unit.l() && !unit.bI());
@@ -219,7 +221,7 @@ final class ModelArena {
                     // 下令时按实际控制席位复查视野。am 重载指定攻击目标，y 重载用于选兵。
                     am target = targets.get(order.getLong("target"));
                     if (target == null || !actor.l() || actor.bI() || !actor.bX.c(target.bX)
-                            || !target.d(actor.bX)) continue;
+                            || !target.d(actor.bX) || !UnitSnapshot.canTarget(actor, target)) continue;
                     commands.add(() -> {
                         var command = engine.cf.a(actor.bX);
                         command.a(actor);

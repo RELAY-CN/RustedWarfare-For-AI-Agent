@@ -54,6 +54,7 @@ async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
         types = await catalog()
         assert "c_tank" == types["tank"]["replaced_by"]
         assert 5000 == types["experimentalHoverTank"]["max_shield"]
+        assert types['lightSub']['ground_requires_water']
         assert 350 == types["c_tank"]["price"]["credits"]
         assert 25 == types["c_tank"]["weapons"][0]["projectile"]["direct_damage"]
         assert len(types["heavyBattleship"]["weapons"]) > 1
@@ -73,11 +74,17 @@ async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
         before = await call("rw_units", scope="own")
         assert 0 == start["tick"] == before["tick"]
         loaded = await catalog()
-        # 预览样本所在的地形会改变建造者和运输艇的原生速度。
+        # 预览样本所在地形会改变速度，以及潜艇对处于水面上的坦克的攻击许可。
         assert types.keys() == loaded.keys()
         for key, unit in types.items():
+            other = loaded[key]
+            if unit.get('ground_requires_water'):
+                for row in (unit, other):
+                    row['matchup'].pop('can_target')
+                    for weapon in row['weapons']:
+                        weapon.pop('can_target')
             assert {k: v for k, v in unit.items() if k != "speed"} == {
-                k: v for k, v in loaded[key].items() if k != "speed"
+                k: v for k, v in other.items() if k != "speed"
             }
         assert before == await call("rw_units", scope="own")
         builder = next(unit for unit in before["units"] if unit["type"] == "builder" and "screen" in unit)
@@ -140,6 +147,11 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
             orders = []
             for player in state["players"]:
                 base = next(u for u in player["units"] if u["side"] == "own" and u["type"] == "commandCenter")
+                assert 4000 == base['max_hp'] == base['hp']
+                assert 280 == base['range']
+                assert not base['ground_requires_water'] and not base['touching_water']
+                assert {'ground': True, 'air': True, 'underwater': False} == base['targets']
+                assert 0 == base['shield'] == base['max_shield'] == base['shield_cooldown']
                 orders.append(dict(unit=base["id"], team=player["team"], kind="produce", type="builder"))
             reply = await client.call_tool("map-model-act", dict(orders=orders, ticks=600))
             assert not reply.isError, reply.content
@@ -164,6 +176,8 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
         await act([dict(unit=base['id'], team=0, kind='produce', type='scout')], 600)
         state = await act([], 300)
         scout = next(u for u in state['players'][0]['units'] if u['type'] == 'scout')
+        assert scout['speed'] > 0 and scout['range'] > 0 and scout['can_attack']
+        assert not scout['airborne'] and not scout['underwater']
         focus = dict(unit=scout['id'], team=0, kind='focus')
         for target in (base['id'], -1):
             assert 0 == (await act([dict(focus, target=target)]))['accepted']
@@ -174,4 +188,5 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
                 break
             state = await act([], 120)
         assert enemies
+        assert all({'hp', 'max_hp', 'shield', 'max_shield', 'can_attack'} <= u.keys() for u in enemies)
         assert 1 == (await act([dict(focus, target=enemies[0]['id'])]))['accepted']

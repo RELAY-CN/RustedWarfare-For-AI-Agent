@@ -89,7 +89,7 @@ final class UnitSnapshot {
         return unit;
     }
 
-    private static boolean canTarget(am unit, am target) {
+    static boolean canTarget(am unit, am target) {
         return unit instanceof y attacker && unit.l() && aq.a(attacker, target);
     }
 
@@ -97,35 +97,50 @@ final class UnitSnapshot {
         return unit instanceof y attacker && unit.l() ? attacker.o(target) : 0;
     }
 
+    // 训练帧和图鉴共用当前形态的数值，避免潜航、升空、升级后仍按初始类型判断射程。
+    static void combatStats(Map<String, Object> data, am unit) {
+        data.put("max_hp", unit.cv);
+        data.put("max_shield", unit.cA);
+        if (unit instanceof j custom) {
+            data.put("shield_regen", custom.y.h);
+            data.put("hp_regen", custom.y.p);
+        }
+        data.put("airborne", unit.i());
+        data.put("underwater", unit.Q());
+        data.put("can_attack", unit.l());
+        if (unit instanceof y attacker) {
+            data.put("speed", attacker.z());
+            if (unit.l()) {
+                data.put("range", attacker.m());
+                // 原版潜艇的对地许可还要求目标接触水面，空中和水下目标单独判定。
+                data.put("ground_requires_water", unit instanceof j custom && !custom.ah());
+                data.put("targets", Map.of("air", attacker.af(), "ground", attacker.ag(), "underwater", attacker.ae()));
+            }
+        }
+    }
+
+    static void vitality(Map<String, Object> data, am unit) {
+        data.put("hp", unit.cu);
+        data.put("shield_cooldown", unit.cz);
+        data.put("shield", unit.cx);
+    }
+
     private static Map<String, Object> stats(as type, am unit, am target) {
         var data = new LinkedHashMap<String, Object>();
         data.put("type", type.i());
         data.put("name", type.e());
         data.put("description", type.f());
-        data.put("max_hp", unit.cv);
-        data.put("max_shield", unit.cA);
+        combatStats(data, unit);
         data.put("max_energy", unit.bd());
         data.put("armour", unit instanceof j custom ? custom.y.l : 0f);
-        if (unit instanceof j custom) {
-            data.put("shield_regen", custom.y.h);
-            data.put("hp_regen", custom.y.p);
-        }
         data.put("building", unit.bI());
         data.put("factory", unit.bJ());
         data.put("builder", unit.ak());
         data.put("movement", type.o().name());
-        data.put("airborne", unit.i());
-        data.put("underwater", unit.Q());
-        data.put("can_attack", unit.l());
         data.put("weapons", List.of());
         if (unit instanceof y attacker) {
-            data.put("speed", attacker.z());
             data.put("sight_tiles", attacker.s());
-            if (unit.l()) {
-                data.put("range", attacker.m());
-                data.put("targets", Map.of("air", attacker.af(), "ground", attacker.ag(), "underwater", attacker.ae()));
-                data.put("weapons", weapons(attacker, target));
-            }
+            if (unit.l()) data.put("weapons", weapons(attacker, target));
         }
         return data;
     }
@@ -187,11 +202,9 @@ final class UnitSnapshot {
             if (x >= 0 && x < engine.cG && screenY >= 0 && screenY < engine.cH) {
                 data.put("screen", Map.of("x", x, "y", screenY));
             }
-            data.put("hp", unit.cu);
-            data.put("shield_cooldown", unit.cz);
+            vitality(data, unit);
             data.put("energy", unit.cB);
             data.put("ammo", unit.cE);
-            data.put("shield", unit.cx);
             data.put("progress", unit.cm);
             data.put("tech", unit.V());
             if (own && unit instanceof y orderable && orderable.ar() != null) {
