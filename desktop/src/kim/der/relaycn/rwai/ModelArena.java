@@ -89,6 +89,11 @@ final class ModelArena {
         return Map.of("cols", land.b, "rows", land.c, "cells", cells.toString());
     }
 
+    static float incomePerSecond(n team) {
+        // PC 1.15 的产出以 40 tick 为周期，模型时钟每秒 60 tick。先按席位计入房间倍率。
+        return team.u() * (60f / 40f);
+    }
+
     Map<String, Object> snapshot(String outcome, int accepted, boolean includeTerrain) {
         var players = new ArrayList<Map<String, Object>>();
         for (n team : seats) {
@@ -141,7 +146,7 @@ final class ModelArena {
                 }
                 units.add(data);
             }
-            players.add(Map.of("team", team.k, "credits", team.o, "units", units));
+            players.add(Map.of("team", team.k, "credits", team.o, "income", incomePerSecond(team), "units", units));
         }
         var result = new LinkedHashMap<String, Object>(Map.of("tick", engine.bx, "outcome", outcome, "accepted", accepted, "players", players,
                 "opponents", opponents, "width", engine.bL.i(), "height", engine.bL.j(), "resources", resources));

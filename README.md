@@ -52,6 +52,8 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 
 首次观测可传 `terrain=true`，缓存 `terrain.rows`、`cols` 和 `cells`。按行读取每个十六进制字符，位值 1、2、4、8 分别表示陆路、建筑、水路和气垫的静态通行条件。格宽和格高分别为 `width/cols` 和 `height/rows`，实际占地仍由游戏校验。
 
+`map-model-act` 为每个席位返回 `credits` 与每秒产出 `income`，后者随房间资源倍率变化。顶部提示在单机模型对局和联网对局显示本席位资金与产出，释放控制或对局进行中同样显示手动时钟。
+
 `map-model-act` 按席位视野返回单位当前 `hp`、`max_hp`、`shield`、`max_shield`、`shield_cooldown`、`airborne`、`underwater`、`touching_water`、`can_attack`。可下令单位有 `speed`，攻击单位提供最大射程 `range` 和可攻击类别 `targets.air/ground/underwater`，自定义单位还有 `shield_regen`、`hp_regen`。若 `ground_requires_water` 为真，对地攻击还要求目标 `touching_water` 为真。`focus` 入队前会按原版规则复查目标是否可攻击。具体炮塔的最小射程、装填时间和对指定单位的攻击限制见图鉴的 `weapons`、`matchup`，预览目标的水面接触状态取决于地图。
 
 `board` 由乘员发出，`target` 指向己方 `dropship`。运输机的 `cargo` 增加后用 `move` 飞往陆地，再用 `unload` 卸载。核井和反核井通过 `produce` 选择 `options` 中的 `upgrade:_0` 备弹，`ammo` 为当前库存。核井 `canLaunch` 为真时可用 `launch` 指定世界坐标 `x,y`。反核井由原版自动拦截。

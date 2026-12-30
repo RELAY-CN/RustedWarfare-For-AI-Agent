@@ -172,6 +172,11 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
             return response.structuredContent or json.loads(response.content[0].text)
 
         initial = await act([])
+        # 不下达任何支出指令，核对十秒实际到账和界面共用的产出值。
+        player = initial['players'][0]
+        after = (await act([], 600))['players'][0]
+        assert 27 == player['income']
+        assert 10 * player['income'] == after['credits'] - player['credits']
         base = next(u for u in initial['players'][0]['units'] if u['type'] == 'commandCenter')
         await act([dict(unit=base['id'], team=0, kind='produce', type='scout')], 600)
         state = await act([], 300)

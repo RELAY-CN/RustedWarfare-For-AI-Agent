@@ -68,7 +68,18 @@ final class DesktopSession {
     private long lastDrawSecond;
 
     GameEvent.Notice notice() {
-        return controlled() ? new GameEvent.Notice("AI  ·  Tick " + engine.bx, lastAction) : null;
+        // 模型退出后对局可能仍在继续，时钟跟随游戏，菜单仍由原界面绘制。
+        if (!controlled() && client.snapshot().getPhase() != GamePhase.PLAYING) return null;
+        n team = engine.bs;
+        int seconds = engine.bx / 60;
+        String title = (controlled() ? "AI" : "手动") + "  ·  Tick " + engine.bx + "  ·  "
+                + seconds / 60 + ":" + (seconds % 60 < 10 ? "0" : "") + seconds % 60;
+        if (team != null && team.k >= 0 && (!controlled() || team.k == playerTeam)) {
+            float income = ModelArena.incomePerSecond(team);
+            String rate = income == (int) income ? Integer.toString((int) income) : Float.toString(income);
+            title += "\n资金 " + (long) team.o + "   " + (income >= 0 ? "+" : "") + rate + "/秒";
+        }
+        return new GameEvent.Notice(title, controlled() ? lastAction : "手动操作");
     }
 
     DesktopSession(GameClient client, FrameCapture capture, DesktopGameApplication game) {
@@ -151,7 +162,19 @@ final class DesktopSession {
                     if (!params.require("orders").isArray()) throw new IllegalArgumentException("需要命令数组");
                     arena = new ModelArena(engine, multiplayer);
                 }
-                int accepted = arena.issue(params.require("orders"));
+                JsonValue orders = params.require("orders");
+                int accepted = arena.issue(orders);
+                // 空轮只是观测，保留最后一批实际操作，方便判断模型何时停止派单。
+                if (orders.notEmpty()) {
+                    JsonValue first = orders.get(0);
+                    String action = first.getString("kind");
+                    if (first.has("type")) action += " " + first.getString("type");
+                    if (first.has("x") && first.has("y")) {
+                        action += " (" + first.getInt("x") + ", " + first.getInt("y") + ")";
+                    }
+                    lastAction = (multiplayer ? "联机" : "单机") + "  ·  " + accepted + "/" + orders.size
+                            + "  ·  " + action;
+                }
                 if (ticks > 0) {
                     var advance = new JsonValue(JsonValue.ValueType.object);
                     advance.addChild("ticks", new JsonValue((long) ticks));
@@ -161,7 +184,9 @@ final class DesktopSession {
                 result.complete(arena.snapshot(outcome(), accepted, params.getBoolean("terrain", false)));
                 return;
             }
-            if (arena != null && !multiplayer) throw new IllegalStateException("模型对局需使用 map-model-act");
+            if (arena != null && !multiplayer && !method.equals("capture")) {
+                throw new IllegalStateException("模型对局需使用 map-model-act");
+            }
             switch (method) {
                 case "step" -> result.complete(step(params, result));
                 case "liveAct" -> result.complete(liveAct(params));
