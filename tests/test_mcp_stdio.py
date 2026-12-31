@@ -207,6 +207,31 @@ def test_start_defaults_support_timelines_without_team_fields() -> None:
     assert (start.ai_count, start.allied_ai_count, start.teamed_up) == (1, 0, True)
 
 
+async def check_branched_import(client: ClientSession) -> None:
+    # 游标在 main 末段中间。另一分支、未来的检查点和游标本身都必须能重演。
+    cursor = structured(await client.call_tool("rw_seek", {"tick": 4}))
+    saved = structured(await client.call_tool("rw_export", {"replay": False, "video": False}))
+    path = Path(saved["instructions"])
+    original = path.read_bytes()
+    params = {"run_id": saved["run_id"]}
+    structured(await client.call_tool("rw_start", {"scenario_id": "SKIRMISH:maps/skirmish/ten-player.tmx"}))
+    previous = structured(await client.call_tool("rw_advance", {"ticks": 7}))
+    for branch, tick in (("branch-1", 4), ("main", 5), ("main", 4)):
+        manifest = json.loads(original)
+        state = manifest["cursor"] if (branch, tick) == ("main", 4) else manifest["branches"][branch][-1]["state"]
+        state["digest"] = "corrupt"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        failure = await client.call_tool("rw_import", params)
+        assert failure.isError and branch in text_content(failure) and f"tick {tick}" in text_content(failure)
+        assert (await client.call_tool("rw_observe")).isError
+        recovered = structured(await client.call_tool("rw_seek", {"tick": 7}))
+        assert previous["scenario_id"] == recovered["scenario_id"]
+        assert previous["digest"] == recovered["digest"]
+    path.write_bytes(original)
+    assert cursor == structured(await client.call_tool("rw_import", params))
+    assert 4 == structured(await client.call_tool("rw_units"))["tick"]
+
+
 @pytest.mark.asyncio
 async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -> None:
     host = FakeGameHost(tmp_path)
@@ -388,6 +413,7 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 replay_units = structured(await client.call_tool("rw_units", {"scope": "own"}))
                 assert replay_units["tick"] == 5
 
+                await check_branched_import(client)
                 imported = structured(await client.call_tool("rw_import", {"run_id": exported["run_id"]}))
                 assert (imported["branch"], imported["tick"]) == ("main", 5)
 

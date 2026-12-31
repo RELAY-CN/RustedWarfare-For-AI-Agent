@@ -168,7 +168,7 @@ class Session:
     async def restore(
         self, timeline: Timeline, branch: str, tick: int,
         bitrate_kbps: int | None = None, stride: int = 1, ctx: Context | None = None,
-        native_replay: bool = False,
+        native_replay: bool = False, verify_only: bool = False,
     ) -> Timeline:
         """从输入或原版回放恢复目标分支，可按固定 tick 间隔采样。"""
         if branch not in timeline.branches:
@@ -206,22 +206,25 @@ class Session:
                 state = step.state
                 inputs = []
                 if state.tick != stop:
-                    raise HostError(f"重演在 tick {state.tick} 提前结束，目标为 {stop}。")
+                    raise HostError(f"分支 {branch} 在 tick {state.tick} 提前结束，目标为 {stop}。")
                 if bitrate_kbps is not None and (state.tick % stride == 0 or state.tick == tick):
                     await self.host.call("videoFrame", tick=state.tick, **encoding)
                 if ctx is not None and state.tick >= next_report:
-                    await ctx.report_progress(state.tick, tick, "重演游戏时间线")
+                    await ctx.report_progress(state.tick, tick, f"重演分支 {branch}")
                     next_report = state.tick + MAX_STEP
             # 原版以观众身份播放，只核对模拟摘要。胜负来自实际玩家对局。
             if native_replay and state.tick == segment.state.tick and state.digest == segment.state.digest:
                 state = segment.state
             if state.tick == segment.state.tick and state != segment.state:
-                raise HostError(f"重演在 tick {state.tick} 与记录分歧。")
+                raise HostError(f"分支 {branch} 在 tick {state.tick} 与记录分歧。")
         if timeline.branch == branch and timeline.cursor.tick == tick and timeline.cursor != state:
-            raise HostError(f"重演在指令清单游标 tick {tick} 与记录分歧。")
-        self.timeline = timeline.model_copy(update={"branch": branch, "cursor": state})
-        self.synced = True
-        return self.timeline
+            raise HostError(f"分支 {branch} 在游标 tick {tick} 与记录分歧。")
+        restored = timeline.model_copy(update={"branch": branch, "cursor": state})
+        # 导入过程中，只有所有分支和最终游标都核对成功才能替换上一局的记录。
+        if not verify_only:
+            self.timeline = restored
+            self.synced = True
+        return restored
 
 
 def location(timeline: Timeline) -> dict:
@@ -532,7 +535,7 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
 
     @mcp.tool()
     async def rw_import(run_id: RunId, ctx: Context) -> dict:
-        """从输出目录中的 run_id/instructions.json 复刻指令，核对当前分支到游标为止的检查点。"""
+        """从输出目录中的 run_id/instructions.json 复刻指令，核对全部分支的检查点后回到记录的游标。"""
         async with lock:
             if session.multiplayer:
                 raise HostError("请先离开当前联网控制会话，再载入单机时间线。")
@@ -544,6 +547,10 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
             if len(data) > MAX_IMPORT_BYTES:
                 raise ValueError("指令清单超过 64 MiB。")
             timeline = Timeline.model_validate_json(data)
+            for branch in timeline.branches:
+                end = timeline.tip(branch)
+                if end and (branch != timeline.branch or end > timeline.cursor.tick):
+                    await session.restore(timeline, branch, end, ctx=ctx, verify_only=True)
             return location(await session.restore(timeline, timeline.branch, timeline.cursor.tick, ctx=ctx))
 
     @mcp.tool()
