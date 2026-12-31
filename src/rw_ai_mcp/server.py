@@ -484,21 +484,21 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
             result = {**location(timeline), "run_id": run_id, "instructions": str(instructions)}
             if not (replay or video):
                 return result
-            path = directory / "game.mp4"
-            try:
-                if replay and (not session.synced or session.replay_data is None and not session.recording):
-                    await session.restore(timeline, timeline.branch, timeline.cursor.tick, ctx=ctx)
-                if replay and session.recording:
-                    session.invalidate()
-                    session.live = False
-                    session.recording = False
-                    payload = await connection.call("finishReplay")
-                    data = base64.b64decode(payload["data"], validate=True)
-                    if not data:
-                        raise HostError("宿主返回了空回放。")
-                    session.replay_data = data
-                    session.synced = True
-                if replay:
+            replay_error = None
+            if replay:
+                try:
+                    if not session.synced or session.replay_data is None and not session.recording:
+                        await session.restore(timeline, timeline.branch, timeline.cursor.tick, ctx=ctx)
+                    if session.recording:
+                        session.invalidate()
+                        session.live = False
+                        session.recording = False
+                        payload = await connection.call("finishReplay")
+                        data = base64.b64decode(payload["data"], validate=True)
+                        if not data:
+                            raise HostError("宿主返回了空回放。")
+                        session.replay_data = data
+                        session.synced = True
                     if session.replay_data is None:
                         raise HostError("当前没有可导出的原版回放。")
                     target = directory / "game.replay"
@@ -511,26 +511,49 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
                     except HostError as error:
                         result["replay_verified"] = False
                         result["replay_error"] = str(error)
-                if video:
-                    temporary = path.with_suffix(".part.mp4")
+                except Exception as error:
+                    replay_error = str(error)
+                    result["replay_error"] = replay_error
+
+            video_error = None
+            if video:
+                path = directory / "game.mp4"
+                temporary = path.with_suffix(".part.mp4")
+                try:
+                    await session.restore(
+                        timeline, timeline.branch, timeline.cursor.tick,
+                        video_bitrate_kbps, video_stride, ctx,
+                    )
+                    media = await connection.call("videoFinish")
+                    # 两端在同一台机器上，流式复制避免大文件经过 JSON 和 Base64。
+                    shutil.copyfile(media["file"], temporary)
+                    if not temporary.stat().st_size:
+                        raise HostError("宿主返回了空视频。")
+                    expected_frames = 1 + (timeline.cursor.tick + video_stride - 1) // video_stride
+                    if media["frames"] != expected_frames:
+                        raise HostError(f"宿主返回 {media['frames']} 帧，预期 {expected_frames} 帧。")
+                    temporary.replace(path)
+                    result.update(video=str(path), video_frames=media["frames"],
+                                  video_bitrate_kbps=video_bitrate_kbps)
+                except Exception as error:
+                    video_error = str(error)
+                finally:
                     try:
-                        await session.restore(
-                            timeline, timeline.branch, timeline.cursor.tick,
-                            video_bitrate_kbps, video_stride, ctx,
-                        )
-                        media = await connection.call("videoFinish")
-                        # 两端在同一台机器上，流式复制避免大文件经过 JSON 和 Base64。
-                        shutil.copyfile(media["file"], temporary)
-                        if not temporary.stat().st_size:
-                            raise HostError("宿主返回了空视频。")
-                        temporary.replace(path)
-                        result.update(video=str(path), video_frames=media["frames"],
-                                      video_bitrate_kbps=video_bitrate_kbps)
-                    finally:
                         temporary.unlink(missing_ok=True)
+                    except OSError as error:
+                        video_error = f"{video_error}; 临时视频清理失败：{error}" if video_error else str(error)
+                    try:
                         await connection.call("videoClose")
-            except Exception as error:
-                raise HostError(f"指令清单已保存，run_id={run_id}。媒体导出失败：{error}") from error
+                    except Exception as error:
+                        video_error = f"{video_error}; 宿主视频清理失败：{error}" if video_error else str(error)
+
+            if replay_error:
+                result["replay_error"] = replay_error
+            if video_error:
+                result["video_error"] = video_error
+            if not ("replay" in result or "video" in result):
+                errors = "; ".join(error for error in (replay_error, video_error) if error)
+                raise HostError(f"指令清单已保存，run_id={run_id}。媒体导出失败：{errors}")
             return result
 
     @mcp.tool()

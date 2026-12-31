@@ -25,6 +25,9 @@ class FakeGameHost:
         self.video = directory / "host.mp4"
         self.samples = []
         self.fail_video = False
+        self.empty_video = False
+        self.video_frame_offset = 0
+        self.fail_replay = False
         self.tick = 0
         self.received_inputs: list[dict] = []
         self.fail_next_input_type: str | None = None
@@ -163,13 +166,15 @@ class FakeGameHost:
             return {"frames": len(self.samples)}
         if method == "videoFinish":
             self.last_samples = self.samples.copy()
-            self.video.write_bytes(b"host-video")
-            return {"file": str(self.video), "frames": len(self.samples)}
+            self.video.write_bytes(b"" if self.empty_video else b"host-video")
+            return {"file": str(self.video), "frames": len(self.samples) + self.video_frame_offset}
         if method == "videoClose":
             self.video.unlink(missing_ok=True)
             self.samples.clear()
             return {}
         if method == "finishReplay":
+            if self.fail_replay:
+                raise ValueError("回放导出失败")
             self.recorded = self.events
             return {"data": base64.b64encode(REPLAY_BYTES).decode("ascii")}
         if method == "playRecording":
@@ -403,7 +408,59 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 host.fail_video = True
                 failure = await client.call_tool("rw_export", {"replay": False})
                 assert failure.isError and "编码失败" in text_content(failure)
+                video_failure = re.search(r"run_id=([0-9a-f]{32})", text_content(failure))
+                assert video_failure
+                assert (tmp_path / "runs" / video_failure[1] / "instructions.json").is_file()
                 assert "videoClose" == host.methods[-1]
+                host.fail_video = False
+
+                host.fail_replay = True
+                replay_failure = structured(await client.call_tool("rw_export", {"video_stride": 2}))
+                assert "回放导出失败" in replay_failure["replay_error"]
+                assert "replay" not in replay_failure and replay_failure["video_frames"] == 4
+                assert Path(replay_failure["video"]).is_file()
+                assert not host.video.exists()
+                host.fail_replay = False
+
+                host.fail_video = True
+                video_failure = structured(await client.call_tool("rw_export", {"video_stride": 2}))
+                assert Path(video_failure["replay"]).read_bytes() == REPLAY_BYTES
+                assert "编码失败" in video_failure["video_error"]
+                assert "video" not in video_failure and not host.video.exists()
+                host.fail_video = False
+
+                host.empty_video = True
+                empty_video = await client.call_tool("rw_export", {"replay": False})
+                assert empty_video.isError and "空视频" in text_content(empty_video)
+                empty_run_id = re.search(r"run_id=([0-9a-f]{32})", text_content(empty_video))[1]
+                empty_directory = tmp_path / "runs" / empty_run_id
+                assert not (empty_directory / "game.mp4").exists()
+                assert not (empty_directory / "game.part.mp4").exists()
+                assert not host.video.exists()
+                host.empty_video = False
+
+                host.video_frame_offset = 1
+                wrong_frames = await client.call_tool("rw_export", {"replay": False, "video_stride": 2})
+                assert wrong_frames.isError and "预期 4 帧" in text_content(wrong_frames)
+                wrong_run_id = re.search(r"run_id=([0-9a-f]{32})", text_content(wrong_frames))[1]
+                wrong_directory = tmp_path / "runs" / wrong_run_id
+                assert not (wrong_directory / "game.mp4").exists()
+                assert not (wrong_directory / "game.part.mp4").exists()
+                assert not host.video.exists()
+                host.video_frame_offset = 0
+
+                host.fail_replay = True
+                host.fail_video = True
+                both_failed = await client.call_tool("rw_export", {"video_stride": 2})
+                assert both_failed.isError
+                both_failure_id = re.search(r"run_id=([0-9a-f]{32})", text_content(both_failed))[1]
+                both_failure_directory = tmp_path / "runs" / both_failure_id
+                assert (both_failure_directory / "instructions.json").is_file()
+                assert not (both_failure_directory / "game.replay").exists()
+                assert not (both_failure_directory / "game.mp4").exists()
+                assert not (both_failure_directory / "game.part.mp4").exists()
+                assert not host.video.exists()
+                host.fail_replay = False
                 host.fail_video = False
 
                 host.diverge = True

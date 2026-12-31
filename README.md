@@ -112,7 +112,7 @@ PC 1.15 中 `gunShip` 价格 800，射程 140。对 `c_tank` 返回 `matchup.can
 
 - `instructions.json` 记录输入、操作意图、电脑实际命令、时间线分支和检查点。导入上限 64 MiB。跨机器复刻时复制整个编号目录。
 - `game.replay` 使用 PC 原版录制器的文件格式与扩展名，传输上限 23 MiB。`replay_verified` 表示当前宿主重放时的原版校验及记录点摘要是否一致。胜负取自实局。遇到差异请查看 `replay_error`。仅导出回放后可用 `rw_seek` 恢复操作。
-- `game.mp4` 由 libGDX Desktop 重演时按整张地图取景，包含双方单位及顶部操作和时间提示。玩家观测仍受迷雾限制。视频为静音 H.264，默认每 4 tick 一帧（15 fps）。`video_stride` 可取 1–60，`video_bitrate_kbps` 可取 100–20000，默认上限 1500 kbps。实际平均码率随画面变化。媒体失败时可用错误中的编号取回。
+- `game.mp4` 由 libGDX Desktop 重演时按整张地图取景，包含双方单位及顶部操作和时间提示。玩家观测仍受迷雾限制。视频为静音 H.264，默认每 4 tick 一帧（15 fps）。`video_stride` 可取 1–60，`video_bitrate_kbps` 可取 100–20000，默认上限 1500 kbps。实际平均码率随画面变化。单项媒体失败时，结果以 `replay_error` 或 `video_error` 报错并保留另一项成功产物；两项都失败时错误包含 `run_id`，可据此取回指令清单。
 
 小体积分享可调用 `rw_export` 并传入下列参数，每秒采样 5 帧。`desktop/run.ps1` 默认从本仓 `.venv` 定位 FFmpeg，也可以在启动游戏前将 `RW_FFMPEG` 设为支持 `libx264` 的可执行文件路径。
 
