@@ -167,6 +167,15 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
             assert "terrain" not in result
             assert len(orders) == result["accepted"]
             assert 600 == result["tick"]
+            observation = await client.call_tool("rw_observe")
+            assert "model · tick 600 · playing" in observation.content[0].text
+            assert any(item.type == "image" for item in observation.content)
+            own = await client.call_tool("rw_units", {"scope": "own"})
+            assert not own.isError, own.content
+            units = own.structuredContent or json.loads(own.content[0].text)
+            assert result["tick"] == units["tick"]
+            assert all(u["team"] == state["players"][0]["team"] for u in units["units"])
+            assert any("screen" in unit for unit in units["units"])
             assert (await client.call_tool("rw_advance")).isError
 
         # 本局只用本方视野搜索攻击目标，禁止向友军或过期 ID 集火。
@@ -203,3 +212,6 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
         assert enemies
         assert all({'hp', 'max_hp', 'shield', 'max_shield', 'can_attack'} <= u.keys() for u in enemies)
         assert 1 == (await act([dict(focus, target=enemies[0]['id'])]))['accepted']
+        assert not (await client.call_tool('rw_release')).isError
+        assert (await client.call_tool('rw_observe')).isError
+        assert (await client.call_tool('map-model-act', {'orders': []})).isError

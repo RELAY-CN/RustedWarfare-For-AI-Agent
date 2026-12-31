@@ -101,7 +101,7 @@ final class DesktopSession {
             drawFrame(engine.bx);
         }
         if (pendingCapture != null && pendingCapture.frame().isDone()) {
-            pendingCapture.tick().complete(engine.bx);
+            pendingCapture.result().complete(new Screen(engine.bx, outcome(), pendingCapture.frame()));
             pendingCapture = null;
         }
     }
@@ -179,18 +179,25 @@ final class DesktopSession {
                     advance.addChild("ticks", new JsonValue((long) ticks));
                     advance.addChild("inputs", new JsonValue(JsonValue.ValueType.array));
                     step(advance, result);
+                } else if (!multiplayer && orders.notEmpty()) {
+                    // 同一 tick 下令后立即观察也要看到本次操作，联机由自然渲染循环刷新。
+                    drawFrame(engine.bx);
                 }
                 result.complete(arena.snapshot(outcome(), accepted, params.getBoolean("terrain", false)));
                 return;
             }
-            if (arena != null && !multiplayer && !method.equals("capture")) {
+            if (arena != null && !multiplayer && !method.equals("capture") && !method.equals("units")) {
                 throw new IllegalStateException("模型对局需使用 map-model-act");
             }
             switch (method) {
                 case "step" -> result.complete(step(params, result));
                 case "liveAct" -> result.complete(liveAct(params));
                 case "units" -> result.complete(UnitSnapshot.read(engine, params));
-                case "capture" -> result.complete(captureScreen());
+                case "capture" -> {
+                    // 联网画面需等自然渲染结束后读取同帧的 tick 和胜负，等待受请求超时约束。
+                    if (multiplayer) pendingCapture = new PendingCapture(capture.request(), result);
+                    else result.complete(new Screen(engine.bx, outcome(), frame));
+                }
                 case "videoFrame" -> {
                     if (engine.bx != params.getInt("tick")) throw new IllegalStateException("视频帧与模拟进度不符");
                     if (video == null) video = game.mapVideo(params.getDouble("fps"), params.getInt("bitrate_kbps"));
@@ -374,11 +381,20 @@ final class DesktopSession {
         if (!events.isArray() || events.size == 0 || events.size > MAX_LIVE_EVENTS) {
             throw new IllegalArgumentException("联网输入数量无效");
         }
-        for (JsonValue event : events) input(event);
-        engine.ad();
-        lastAction = intent.replaceAll("\\s+", " ");
+        applyInputs(events, intent);
         return Map.of("mode", "multiplayer", "tick", engine.bx, "outcome", outcome(),
                 "applied_events", events.size);
+    }
+
+    private void applyInputs(JsonValue events, String intent) {
+        var descriptions = new java.util.ArrayList<String>();
+        for (JsonValue event : events) {
+            input(event);
+            descriptions.add(describe(event));
+        }
+        // 输入和渲染由同一线程执行，先提交本步的指针状态再让界面读取。
+        engine.ad();
+        lastAction = intent.replaceAll("\\s+", " ") + "  ·  " + String.join(" + ", descriptions);
     }
 
     private String outcome() {
@@ -399,13 +415,8 @@ final class DesktopSession {
         if (replaying && (events.notEmpty() || ticks > recordedEnd - engine.bx)) {
             throw new IllegalArgumentException("原版回放只允许推进到录制终点");
         }
-        for (JsonValue event : events) input(event);
-        // 输入和渲染由同一线程执行，先提交本步的指针状态再让界面读取。
         if (events.notEmpty()) {
-            engine.ad();
-            var descriptions = new java.util.ArrayList<String>();
-            for (JsonValue event : events) descriptions.add(describe(event));
-            lastAction = intent.replaceAll("\\s+", " ") + "  ·  " + String.join(" + ", descriptions);
+            applyInputs(events, intent);
         } else if (replaying && !intent.isBlank()) {
             lastAction = "原版回放  ·  " + intent.replaceAll("\\s+", " ");
         }
@@ -476,20 +487,10 @@ final class DesktopSession {
         if (!frame.isDone() || engine.bx != tick) throw new IllegalStateException("绘制目标 tick " + tick + "，实际 " + engine.bx);
     }
 
-    private Screen captureScreen() {
-        if (!multiplayer) return new Screen(engine.bx, frame);
-        Future<CapturedFrame> requested = capture.request();
-        var tick = new CompletableFuture<Integer>();
-        pendingCapture = new PendingCapture(requested, tick);
-        return new Screen(tick, requested);
-    }
+    private record PendingCapture(Future<CapturedFrame> frame, CompletableFuture<Object> result) { }
 
     /** 截图包含 UI，PNG 编码交给连接线程，避免在 GL 线程上等待 Future。 */
-    record Screen(Future<Integer> tick, Future<CapturedFrame> frame) {
-        Screen(int tick, Future<CapturedFrame> frame) {
-            this(CompletableFuture.completedFuture(tick), frame);
-        }
-
+    record Screen(int tick, String outcome, Future<CapturedFrame> frame) {
         Map<String, Object> encode() throws ExecutionException, InterruptedException, IOException {
             CapturedFrame image = frame.get();
             var rgb = new BufferedImage(image.getWidth(), image.getHeight(), BufferedImage.TYPE_INT_RGB);
@@ -503,12 +504,11 @@ final class DesktopSession {
             }
             var out = new ByteArrayOutputStream();
             ImageIO.write(rgb, "png", out);
-            return Map.of("tick", tick.get(), "width", image.getLogicalWidth(), "height", image.getLogicalHeight(),
+            return Map.of("tick", tick, "outcome", outcome,
+                    "width", image.getLogicalWidth(), "height", image.getLogicalHeight(),
                     "png", Base64.getEncoder().encodeToString(out.toByteArray()));
         }
     }
-
-    private record PendingCapture(Future<CapturedFrame> frame, CompletableFuture<Integer> tick) { }
 
     private static String describe(JsonValue event) {
         String type = event.getString("type");
@@ -603,6 +603,10 @@ final class DesktopSession {
 
     void release() {
         closeVideo();
+        if (pendingCapture != null) {
+            pendingCapture.result().completeExceptionally(new IllegalStateException("联网截图时对局控制已失效"));
+            pendingCapture = null;
+        }
         if (!controlled()) return;
         if (arena != null) {
             arena.release();

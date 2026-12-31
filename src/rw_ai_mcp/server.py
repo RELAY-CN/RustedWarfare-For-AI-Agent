@@ -11,7 +11,6 @@ from uuid import uuid4
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ImageContent, TextContent
-from PIL import Image
 from pydantic import Field
 
 from .capture import model_png, open_frame
@@ -47,11 +46,18 @@ class Session:
         self.synced = False
         self.replay_data: bytes | None = None
         self.observation: tuple[str, tuple[int, int]] | None = None
-        self.multiplayer = False
+        self.model_tick: int | None = None
         self.live_dimensions: tuple[int, int] | None = None
+
+    @property
+    def multiplayer(self) -> bool:
+        """联网由游戏驱动，只有本地模型会话持有固定的观测 tick。"""
+        return self.live_dimensions is not None and self.model_tick is None
 
     def saved(self) -> Timeline:
         """失去控制时仍可导出和恢复已确认的记录。"""
+        if self.model_tick is not None:
+            raise HostError("当前由模型接管，使用 map-model-act 下令和推进，rw_observe 和 rw_units 观测。")
         if self.timeline is None:
             raise HostError("请先用 rw_start 或 rw_import 载入对局。")
         return self.timeline
@@ -71,6 +77,13 @@ class Session:
         """一次未确认的宿主操作足以使画面和游标失效。"""
         self.synced = False
         self.observation = None
+        self.model_tick = None
+        self.live_dimensions = None
+
+    async def release(self) -> None:
+        """断开后由桌面宿主释放已按下的按键和鼠标。"""
+        self.invalidate()
+        await self.host.close()
 
     async def _load(self, scenario_id: str, difficulty: int, teams: Teams) -> Start:
         # 地图、出生点等由宿主校验。只有明确在换局前拒绝，旧画面和控制权才仍然有效。
@@ -103,22 +116,15 @@ class Session:
         self.synced = True
         return self.timeline
 
-    async def join_live(self) -> dict:
-        """接管游戏内已经开始的联网对局，不暂停或推进模拟帧。"""
-        reply = await self.host.call("joinLive")
-        if reply.get("mode") != "multiplayer" or any(
-            type(reply.get(key)) is not int or reply[key] < 1 for key in ("width", "height")
-        ):
-            raise HostError("游戏宿主返回了无效的联网会话。")
+    def take_control(self, width: int, height: int, model_tick: int | None = None) -> None:
+        """联网和模型会话只保留玩家视窗，不再记录像素操作时间线。"""
+        self.invalidate()
         self.timeline = None
         self.recording = False
         self.live = False
-        self.synced = False
         self.replay_data = None
-        self.observation = None
-        self.live_dimensions = (reply["width"], reply["height"])
-        self.multiplayer = True
-        return reply
+        self.live_dimensions = (width, height)
+        self.model_tick = model_tick
 
     async def step(
         self, previous: State, ticks: int, inputs: list[GameInput], intent: str,
@@ -152,12 +158,12 @@ class Session:
         self.synced = True
         return self.timeline
 
-    async def frame(self, initial: Start, state: State) -> Image.Image:
-        """只接受当前 tick 和逻辑分辨率匹配的已渲染画面。"""
-        reply = await self.host.call("capture")
-        if (reply["tick"], reply["width"], reply["height"]) != (state.tick, initial.width, initial.height):
-            raise HostError("截图 tick 或输入分辨率已变化。请恢复时间线并保持游戏视窗大小。")
-        return open_frame(reply["png"])
+    def view(self) -> tuple[tuple[int, int], int | None]:
+        """本地玩家和模型都有固定 tick，联网对局只固定输入分辨率。"""
+        if self.live_dimensions is not None:
+            return self.live_dimensions, self.model_tick
+        timeline = self.current(require_live=False)
+        return (timeline.start.width, timeline.start.height), timeline.cursor.tick
 
     async def restore(
         self, timeline: Timeline, branch: str, tick: int,
@@ -284,54 +290,71 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
         async with lock:
             if session.multiplayer and ticks:
                 raise HostError("联网对局不能控制帧。")
-            if not session.multiplayer and session.timeline is not None:
-                if session.current().cursor.tick or ticks or orders:
+            if session.live_dimensions is None:
+                timeline = session.current()
+                if timeline.cursor.tick or ticks or orders:
                     raise HostError("请在单机开局使用空 orders 和 ticks=0 接管模型。")
-            reply = await connection.call("map-model-act", orders=orders, ticks=ticks, terrain=terrain)
-            session.observation = None
-            if not session.multiplayer:
-                session.timeline = None
+                # 接管会改变盟友的电脑控制。未收到回执时只能从已确认的时间线恢复。
                 session.invalidate()
+            session.observation = None
+            try:
+                reply = await connection.call("map-model-act", orders=orders, ticks=ticks, terrain=terrain)
+            except (ConnectionError, asyncio.CancelledError):
+                session.invalidate()
+                raise
+            if not session.multiplayer:
+                previous = session.model_tick or 0
+                tick = reply.get("tick")
+                ended = reply.get("outcome") in ("victory", "defeat", "draw")
+                if type(tick) is not int or not (tick == previous + ticks or ended and previous < tick < previous + ticks):
+                    await session.release()
+                    raise HostError(f"模型对局从 tick {previous} 请求推进 {ticks}，实际到达 {tick}。")
+                if session.timeline is not None:
+                    start = session.timeline.start
+                    session.take_control(start.width, start.height, tick)
+                else:
+                    session.model_tick = tick
             return reply
 
     @mcp.tool()
     async def rw_live_join() -> dict:
         """接管游戏窗口中已开始的联网对局，保持游戏实时运行。"""
         async with lock:
-            return await session.join_live()
+            reply = await connection.call("joinLive")
+            if reply.get("mode") != "multiplayer" or any(
+                type(reply.get(key)) is not int or reply[key] < 1 for key in ("width", "height")
+            ):
+                await session.release()
+                raise HostError("游戏宿主返回了无效的联网会话。")
+            session.take_control(reply["width"], reply["height"])
+            return reply
 
     @mcp.tool(structured_output=False)
     async def rw_observe() -> list[TextContent | ImageContent]:
         """返回玩家实际可见的 PNG 和用于本次像素操作的 frame_id。"""
         async with lock:
-            if session.multiplayer:
-                session.observation = None
+            logical_size, tick = session.view()
+            session.observation = None
+            try:
                 reply = await connection.call("capture")
+                if (reply["width"], reply["height"]) != logical_size or tick is not None and reply["tick"] != tick:
+                    raise HostError("截图 tick 或输入分辨率已变化，请重新接管或用 rw_seek 恢复时间线。")
                 frame = open_frame(reply["png"])
                 data = model_png(frame)
-                frame_id = uuid4().hex
-                session.observation = frame_id, frame.size
-                return [
-                    TextContent(type="text", text=(
-                        f"multiplayer · tick {reply['tick']} · playing · "
-                        f"{frame.width}×{frame.height} 左上角原点 · frame_id={frame_id}"
-                    )),
-                    ImageContent(type="image", mimeType="image/png", data=base64.b64encode(data).decode("ascii")),
-                ]
-            timeline = session.current(require_live=False)
-            try:
-                frame = await session.frame(timeline.start, timeline.cursor)
-                data = model_png(frame)
-            except Exception:
-                session.invalidate()
+            except (Exception, asyncio.CancelledError):
+                await session.release()
                 raise
+            timeline = session.timeline
+            if timeline is None:
+                mode = "multiplayer" if session.multiplayer else "model"
+                status = f"{mode} · tick {reply['tick']} · {reply.get('outcome', '胜负未知')}"
+            else:
+                status = (f"{timeline.scenario_id} · tick {timeline.cursor.tick} · "
+                          f"{timeline.cursor.outcome} · {timeline.branch}")
             frame_id = uuid4().hex
             session.observation = frame_id, frame.size
             return [
-                TextContent(type="text", text=(
-                    f"{timeline.scenario_id} · tick {timeline.cursor.tick} · {timeline.cursor.outcome} · "
-                    f"{timeline.branch} · {frame.width}×{frame.height} 左上角原点 · frame_id={frame_id}"
-                )),
+                TextContent(type="text", text=f"{status} · {frame.width}×{frame.height} 左上角原点 · frame_id={frame_id}"),
                 ImageContent(type="image", mimeType="image/png", data=base64.b64encode(data).decode("ascii")),
             ]
 
@@ -354,20 +377,19 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
     ) -> dict:
         """读取可见单位、资金和特性。selected 附己方动作，联网数据按实时 tick 返回。"""
         async with lock:
-            if session.multiplayer:
-                logical_size = session.live_dimensions
+            logical_size, tick = session.view()
+            try:
                 reply = await connection.call("units", scope=scope, offset=offset, limit=limit)
-            else:
-                timeline = session.current(require_live=False)
-                logical_size = (timeline.start.width, timeline.start.height)
-                reply = await connection.call("units", scope=scope, offset=offset, limit=limit)
-                if reply["tick"] != timeline.cursor.tick:
-                    session.invalidate()
-                    raise HostError("单位快照与时间线 tick 不一致，请用 rw_seek 恢复。")
+            except (ConnectionError, asyncio.CancelledError):
+                session.invalidate()
+                raise
+            if tick is not None and reply["tick"] != tick:
+                await session.release()
+                raise HostError("单位快照与当前 tick 不一致，请重新接管或用 rw_seek 恢复。")
             # 只在有对应画面时给出可点击的像素，避免混用逻辑分辨率和缩略图。
             for unit in reply["units"]:
                 point = unit.pop("screen", None)
-                if point is not None and session.observation is not None and logical_size is not None:
+                if point is not None and session.observation is not None:
                     width, height = session.observation[1]
                     unit["screen"] = {
                         "x": point["x"] * width // logical_size[0],
@@ -391,9 +413,13 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
                 session.observation = None
                 # 每批由 GL 线程在自然渲染循环中处理，按下与松开分帧送达。
                 applied = 0
-                for batch in batches:
-                    reply = await connection.call("liveAct", inputs=[event.model_dump() for event in batch], intent=intent)
-                    applied += reply["applied_events"]
+                try:
+                    for batch in batches:
+                        reply = await connection.call("liveAct", inputs=[event.model_dump() for event in batch], intent=intent)
+                        applied += reply["applied_events"]
+                except (Exception, asyncio.CancelledError):
+                    await session.release()
+                    raise
                 return {**reply, "applied_events": applied}
             timeline = session.current()
             observation = session.observation
@@ -414,8 +440,7 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
                         break
             except (Exception, asyncio.CancelledError):
                 session.timeline = original
-                session.invalidate()
-                await connection.close()
+                await session.release()
                 raise
             await ctx.info(f"玩家输入已推进 {completed} tick，目的为 {intent}，当前 tick {timeline.cursor.tick}。")
             return {**location(timeline), "intent": intent, "applied_ticks": completed, "requested_ticks": len(batches)}
@@ -525,10 +550,7 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
     async def rw_release() -> dict:
         """归还实体玩家控制。时间线可导出，或用 rw_seek 重新接管。"""
         async with lock:
-            session.invalidate()
-            await connection.close()
-            session.multiplayer = False
-            session.live_dimensions = None
+            await session.release()
             return {"released": True}
 
     @mcp.prompt()

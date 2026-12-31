@@ -37,6 +37,7 @@ class FakeGameHost:
         self.start_params: dict | None = None
         self.ignore_teams = False
         self.multiplayer = False
+        self.model_end: int | None = None
         self.png = self._png()
 
     @staticmethod
@@ -109,13 +110,19 @@ class FakeGameHost:
             return {"phase": "MENU", "players": 0, "map": ""}
         if method == "map-model-act":
             self.tick += params["ticks"]
-            return {"tick": self.tick, "accepted": len(params["orders"])}
+            ended = self.model_end is not None and self.tick >= self.model_end
+            if ended:
+                self.tick = self.model_end
+            return {"tick": self.tick, "outcome": "victory" if ended else "playing", "accepted": len(params["orders"])}
         if method == "joinLive":
             self.multiplayer = True
             return {"mode": "multiplayer", "tick": self.tick, "width": 128, "height": 96, "outcome": "playing"}
         if method == "liveAct":
             if not self.multiplayer:
                 raise ValueError("not in multiplayer")
+            if any(event["type"] == self.fail_next_input_type for event in params["inputs"]):
+                self.fail_next_input_type = None
+                raise ValueError("injected live input failure")
             self.received_inputs.extend(params["inputs"])
             return {"mode": "multiplayer", "tick": self.tick, "outcome": "playing",
                     "applied_events": len(params["inputs"])}
@@ -147,7 +154,7 @@ class FakeGameHost:
                 {"id": 42, "type": "builder", "screen": {"x": 16, "y": 24}},
             ], "scope": params["scope"]}
         if method == "capture":
-            return {"tick": self.tick, "width": 128, "height": 96, "png": self.png}
+            return {"tick": self.tick, "outcome": "playing", "width": 128, "height": 96, "png": self.png}
         if method == "videoFrame":
             if self.fail_video:
                 raise ValueError("编码失败")
@@ -239,6 +246,7 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 for invalid in ({"limit": 0}, {"limit": 101}, {"offset": -1}, {"query": "a" * 513}):
                     assert (await client.call_tool("rw_catalog", invalid)).isError
                 assert (await client.call_tool("rw_units")).isError
+                assert (await client.call_tool("map-model-act", {"orders": []})).isError
                 maps = await client.call_tool("rw_maps")
                 assert structured(maps) == [
                     {"id": "CHALLENGE:maps/survival/test.tmx", "title": "Local Survival", "mode": "survival"},
@@ -270,7 +278,32 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 assert (await client.call_tool("map-model-act", {"orders": [], "ticks": 1})).isError
                 assert 0 == structured(await client.call_tool("map-model-act", {"orders": []}))["tick"]
                 assert 300 == structured(await client.call_tool("map-model-act", {"orders": [], "ticks": 300}))["tick"]
+                assert (await client.call_tool("rw_start", {"scenario_id": "missing"})).isError
+                observation = await client.call_tool("rw_observe")
+                assert "model · tick 300 · playing" in text_content(observation)
+                assert any(item.type == "image" for item in observation.content)
+                model_units = structured(await client.call_tool("rw_units"))
+                assert 300 == model_units["tick"]
+                assert {"x": 16, "y": 24} == model_units["units"][0]["screen"]
+                assert (await client.call_tool("rw_act", {
+                    "frame_id": re.search(r"frame_id=([0-9a-f]{32})", text_content(observation))[1],
+                    "actions": [{"kind": "click", "at": {"x": 16, "y": 24}}], "intent": "模型模式禁止点击",
+                })).isError
                 assert (await client.call_tool("rw_advance")).isError
+                assert (await client.call_tool("rw_seek", {"tick": 0})).isError
+                assert (await client.call_tool("rw_export", {"video": False, "replay": False})).isError
+                assert 301 == structured(await client.call_tool("map-model-act", {"orders": [], "ticks": 1}))["tick"]
+                assert "screen" not in structured(await client.call_tool("rw_units"))["units"][0]
+                host.tick -= 1
+                short_step = await client.call_tool("map-model-act", {"orders": [], "ticks": 10})
+                assert short_step.isError and "tick" in text_content(short_step)
+                assert (await client.call_tool("rw_observe")).isError
+                structured(await client.call_tool("rw_start", {"scenario_id": large_teams["scenario_id"]}))
+                structured(await client.call_tool("map-model-act", {"orders": []}))
+                host.model_end = 5
+                won = structured(await client.call_tool("map-model-act", {"orders": [], "ticks": 10}))
+                assert (5, "victory") == (won["tick"], won["outcome"])
+                host.model_end = None
                 started = structured(await client.call_tool("rw_start", {"scenario_id": "CHALLENGE:maps/survival/test.tmx"}))
                 assert started["tick"] == 0
 
@@ -405,8 +438,20 @@ async def test_stdio_mcp_drives_and_replays_a_branched_session(tmp_path: Path) -
                 }))
                 assert (live_action["mode"], live_action["tick"], live_action["applied_events"]) == ("multiplayer", 5, 2)
                 assert ["joinLive", "capture", "units", "liveAct", "liveAct"] == host.methods
+                observation = await client.call_tool("rw_observe")
+                host.fail_next_input_type = "pointer_up"
+                closed = host.connections_closed
+                failed = await client.call_tool("rw_act", {
+                    "frame_id": re.search(r"frame_id=([0-9a-f]{32})", text_content(observation))[1],
+                    "actions": [{"kind": "click", "at": {"x": 16, "y": 24}}], "intent": "中断联网手势",
+                })
+                assert failed.isError
+                assert (await client.call_tool("rw_observe")).isError
+                assert closed + 1 == host.connections_closed
+                assert "multiplayer" == structured(await client.call_tool("rw_live_join"))["mode"]
                 release = structured(await client.call_tool("rw_release"))
                 assert release == {"released": True}
+                assert (await client.call_tool("map-model-act", {"orders": []})).isError
                 host.ignore_teams = True
                 changed = await client.call_tool("rw_start", {
                     "scenario_id": large_teams["scenario_id"], "ai_count": 9, "allied_ai_count": 4,
