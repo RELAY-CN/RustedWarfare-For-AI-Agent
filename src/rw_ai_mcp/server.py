@@ -183,7 +183,7 @@ class Session:
         else:
             initial = await self._load(timeline.scenario_id, timeline.difficulty, timeline.start)
             if initial != timeline.start:
-                raise HostError("开局状态与指令清单不一致。请核对游戏、地图、难度及逻辑分辨率。")
+                raise HostError("开局状态与指令清单不一致。请核对游戏、地图、难度、逻辑分辨率和 rw.fullMap 视角。")
             state = initial.state
         if state != timeline.start.state:
             raise HostError(f"回放开局与指令清单不一致，tick={state.tick}。")

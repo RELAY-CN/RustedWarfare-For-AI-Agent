@@ -356,9 +356,11 @@ final class DesktopSession {
                 if (!engine.cb.k()) throw new IllegalStateException("原版录制启动失败");
                 prepareScreen();
                 var options = request.getSkirmish();
+                // 自由视角沿用旧清单的开局标识，显式全图取景时阻止跨视角重放点击。
+                String anchor = engine.t() + ":" + request + (Boolean.getBoolean("rw.fullMap") ? ":fullMap" : "");
                 result.complete(Map.of("ai_count", options == null ? 1 : options.getAiCount(),
                         "allied_ai_count", options == null ? 0 : options.getAlliedAiCount(),
-                        "teamed_up", options == null || options.getTeamedUp(), "anchor", engine.t() + ":" + request, "width", Gdx.graphics.getWidth(),
+                        "teamed_up", options == null || options.getTeamedUp(), "anchor", anchor, "width", Gdx.graphics.getWidth(),
                         "height", Gdx.graphics.getHeight(), "tick_rate", 60, "state", state()));
             } catch (Exception error) {
                 release();

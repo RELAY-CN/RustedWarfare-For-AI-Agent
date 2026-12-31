@@ -32,6 +32,8 @@ public final class DesktopMain extends ApplicationAdapter implements Supplier<Ga
         if (port < 1 || port > 65535) throw new IllegalArgumentException("无效的 RW_AGENT_PORT");
         System.setProperty("rw.plugins", Path.of(args[0]).toAbsolutePath().toString());
         System.setProperty("rw.protocol", AgentPlugin.ID);
+        // 已录制的像素输入依赖原版自由视角。全地图视频有独立的取景逻辑。
+        System.getProperties().putIfAbsent("rw.fullMap", "false");
         var config = new Lwjgl3ApplicationConfiguration();
         config.setTitle("Rusted Warfare · AI Agent");
         config.setWindowedMode(1280, 800);
