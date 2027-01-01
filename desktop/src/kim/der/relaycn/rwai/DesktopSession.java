@@ -5,8 +5,10 @@ import com.badlogic.gdx.InputProcessor;
 import com.badlogic.gdx.utils.JsonValue;
 import com.corrodinggames.rts.game.i;
 import com.corrodinggames.rts.game.n;
+import com.corrodinggames.rts.game.units.al;
 import com.corrodinggames.rts.game.units.am;
 import com.corrodinggames.rts.gameFramework.l;
+import com.corrodinggames.rts.gameFramework.w;
 import kim.der.relaycn.rwframework.capture.CapturedFrame;
 import kim.der.relaycn.rwframework.capture.FrameCapture;
 import kim.der.relaycn.rwframework.ui.CommandResult;
@@ -28,6 +30,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -41,6 +44,8 @@ import java.util.concurrent.Future;
 /** 只有 GL 线程访问引擎和玩家输入。时间线和分支归 MCP 管理。 */
 final class DesktopSession {
     private static final int MAX_LIVE_EVENTS = 144;
+    private static final int COLLISION_SLOTS = 50;
+    private static final float OFF_MAP = -1000f;
     private final GameClient client;
     private final GameContent content;
     private final FrameCapture capture;
@@ -352,7 +357,7 @@ final class DesktopSession {
                 engine.Q();
                 String name = "rw-ai-" + UUID.randomUUID() + ".replay";
                 recording = engine.cb.a(name, false).toPath();
-                engine.cb.d(name);
+                startRecording(name);
                 if (!engine.cb.k()) throw new IllegalStateException("原版录制启动失败");
                 prepareScreen();
                 var options = request.getSkirmish();
@@ -368,6 +373,31 @@ final class DesktopSession {
             }
             return Unit.INSTANCE;
         });
+    }
+
+    private void startRecording(String name) {
+        if (engine.ce == null || !engine.ce.k) {
+            engine.cb.d(name);
+            return;
+        }
+        // PC 1.15 按本地席位检查生存基地。给中立观众标记一棵地图外的树，避免首波前判负。
+        // y.g(float) 按单位下标模 50 和模 5 调度碰撞，须补满一轮才能保持后续出兵的碰撞时机。
+        var markers = new ArrayList<al>(COLLISION_SLOTS);
+        try {
+            for (int index = 0; index < COLLISION_SLOTS; index++) {
+                // 预览构造不分配实战 ID，只在录制器同步写入开局存档时加入序列化列表。
+                var marker = new al(true);
+                marker.eh = Long.MAX_VALUE - index;
+                marker.bX = n.i;
+                marker.bP = index == 0;
+                marker.eo = marker.ep = OFF_MAP;
+                markers.add(marker);
+                w.er.a(marker);
+            }
+            engine.cb.d(name);
+        } finally {
+            markers.forEach(w.er::remove);
+        }
     }
 
     private Map<String, Object> state() {
@@ -389,7 +419,7 @@ final class DesktopSession {
     }
 
     private void applyInputs(JsonValue events, String intent) {
-        var descriptions = new java.util.ArrayList<String>();
+        var descriptions = new ArrayList<String>();
         for (JsonValue event : events) {
             input(event);
             descriptions.add(describe(event));
@@ -585,8 +615,6 @@ final class DesktopSession {
         replayMismatches = engine.cb.getClass().getDeclaredField("l");
         replayMismatches.setAccessible(true);
         lastAction = "原版回放";
-        // 生存模式按本地玩家是否仍有基地生成波次，观众队伍没有指挥中心。
-        engine.bs = n.k(playerTeam);
         prepareScreen();
         return state();
     }

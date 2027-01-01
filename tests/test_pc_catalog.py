@@ -127,7 +127,36 @@ async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
         assert 1 + (end["tick"] + 9) // 10 == exported["video_frames"] == sum(1 for _ in frames)
         assert moved == await call("rw_units", scope="own")
         assert end["digest"] == (await call("rw_import", run_id=exported["run_id"]))["digest"]
-        assert (await call("rw_release"))["released"]
+
+        async def verify_survival_replay(wave: int) -> None:
+            battle = await call("rw_units", scope="own")
+            assert wave == battle["wave"]
+            assert any(u["type"] == "commandCenter" and u["hp"] > 0 for u in battle["units"])
+            playback = await call("rw_export", video=False)
+            assert playback.get("replay_verified"), playback.get("replay_error")
+            # 原版观众无可操作单位，切回玩家身份会掩盖停止出兵的问题。
+            spectator = await call("rw_units", scope="own")
+            assert 0 == spectator["total"]
+            assert (battle["tick"], wave) == (spectator["tick"], spectator["wave"])
+            assert (await call("rw_release"))["released"]
+
+        for _ in range(7):
+            await call("rw_advance", ticks=600)
+        await verify_survival_replay(1)
+
+        # 首条命令之前也要逐帧对齐，首波在 tick 3000 出现，后续校验覆盖第八波交战。
+        await call("rw_start", scenario_id=start["scenario_id"], difficulty=-2)
+        assert 1 == (await call("rw_advance"))["tick"]
+        for _ in range(4):
+            await call("rw_advance", ticks=600)
+        for ticks, tick, wave in ((598, 2999, 0), (1, 3000, 1), (1, 3001, 1)):
+            await call("rw_advance", ticks=ticks)
+            state = await call("rw_units", scope="own")
+            assert (tick, wave) == (state["tick"], state["wave"])
+        for _ in range(36):
+            await call("rw_advance", ticks=600)
+        await verify_survival_replay(8)
+
 
 @pytest.mark.skipif(os.getenv("RW_TEST_PC") != "1", reason="需要独立 PC 游戏宿主")
 @pytest.mark.asyncio
