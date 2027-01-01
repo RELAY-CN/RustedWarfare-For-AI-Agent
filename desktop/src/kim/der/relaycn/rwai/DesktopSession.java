@@ -64,6 +64,7 @@ final class DesktopSession {
     private Path recording;
     private int recordedEnd;
     private java.lang.reflect.Field replayMismatches;
+    private java.lang.reflect.Field replayEnded;
     private Future<CapturedFrame> frame;
     private PendingCapture pendingCapture;
     private float previousDelta;
@@ -359,6 +360,10 @@ final class DesktopSession {
                 recording = engine.cb.a(name, false).toPath();
                 startRecording(name);
                 if (!engine.cb.k()) throw new IllegalStateException("原版录制启动失败");
+                // PC 1.15 在首条命令前跳过 wait。直接给录制器一个无单位、无动作的起点，保留空局时长。
+                var start = engine.cf.b();
+                start.i = engine.bs;
+                engine.cb.a(start, 0);
                 prepareScreen();
                 var options = request.getSkirmish();
                 // 自由视角沿用旧清单的开局标识，显式全图取景时阻止跨视角重放点击。
@@ -464,6 +469,10 @@ final class DesktopSession {
                 engine.bu = engine.cb.i() ? Math.nextUp(delta) : delta;
                 if (replaying) {
                     engine.a(delta);
+                    // 读取 end 或意外 EOF 后引擎仍会推进模拟，单看 tick 和摘要会误报成功。
+                    if (replayEnded.getBoolean(engine.cb)) {
+                        throw new IllegalStateException("原版回放在 tick " + (next - 1) + " 提前结束，目标 " + recordedEnd);
+                    }
                     if (replayMismatches.getInt(engine.cb) != 0) {
                         throw new IllegalStateException("原版校验在 tick " + engine.bx + " 失步");
                     }
@@ -614,6 +623,8 @@ final class DesktopSession {
         // PC 1.15 原生校验计数覆盖 MCP 两个检查点之间的失步。
         replayMismatches = engine.cb.getClass().getDeclaredField("l");
         replayMismatches.setAccessible(true);
+        replayEnded = engine.cb.getClass().getDeclaredField("s");
+        replayEnded.setAccessible(true);
         lastAction = "原版回放";
         prepareScreen();
         return state();

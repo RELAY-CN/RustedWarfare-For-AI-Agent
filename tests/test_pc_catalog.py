@@ -147,9 +147,19 @@ async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
         # 首条命令之前也要逐帧对齐，首波在 tick 3000 出现，后续校验覆盖第八波交战。
         await call("rw_start", scenario_id=start["scenario_id"], difficulty=-2)
         assert 1 == (await call("rw_advance"))["tick"]
+        idle = await call("rw_advance", ticks=119)
+        short = await call("rw_export", video=False)
+        assert short.get("replay_verified"), short.get("replay_error")
+        # PC 1.15 会直接跳过首条命令前的 wait。无输入短局也必须先读到命令再等到末帧。
+        data = Path(short["replay"]).read_bytes()
+        save = data.index(b"\x00\x08gamesave") + len(b"\x00\x08gamesave")
+        events = data[save + 4 + int.from_bytes(data[save:save + 4], "big"):]
+        assert events.startswith(b"\x00\x02rc")
+        assert b"\x00\x04wait\x00\x00\x00\x04" + idle["tick"].to_bytes(4, "big") in events
+        assert idle["digest"] == (await call("rw_seek", tick=idle["tick"]))["digest"]
         for _ in range(4):
             await call("rw_advance", ticks=600)
-        for ticks, tick, wave in ((598, 2999, 0), (1, 3000, 1), (1, 3001, 1)):
+        for ticks, tick, wave in ((479, 2999, 0), (1, 3000, 1), (1, 3001, 1)):
             await call("rw_advance", ticks=ticks)
             state = await call("rw_units", scope="own")
             assert (tick, wave) == (state["tick"], state["wave"])
