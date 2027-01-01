@@ -45,7 +45,7 @@ final class LoopbackServer implements AutoCloseable {
                     if (!listener.isClosed()) System.err.println("桌面控制连接结束：" + failure.getMessage());
                 } finally {
                     peer = null;
-                    app.postRunnable(session::release);
+                    app.postRunnable(session::disconnect);
                 }
             }
         }, "rw-ai-loopback");

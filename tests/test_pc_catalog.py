@@ -1,5 +1,6 @@
 """显式启用时连接独占的 PC 1.15 原版宿主，测试会替换当前对局。"""
 
+import asyncio
 import json
 import os
 import re
@@ -139,6 +140,13 @@ async def test_pc_catalog_and_timeline(tmp_path: Path) -> None:
             assert 0 == spectator["total"]
             assert (battle["tick"], wave) == (spectator["tick"], spectator["wave"])
             assert (await call("rw_release"))["released"]
+            # 断连清理和离开对局由 GL 线程先后执行，观众局不能继续模拟并写入自动存档。
+            for _ in range(50):
+                status = await call("map-model-room", action="status")
+                if status["phase"] == "MENU":
+                    break
+                await asyncio.sleep(0.1)
+            assert "MENU" == status["phase"]
 
         for _ in range(7):
             await call("rw_advance", ticks=600)
@@ -252,5 +260,7 @@ async def test_pc_model_seats(tmp_path: Path) -> None:
         assert all({'hp', 'max_hp', 'shield', 'max_shield', 'can_attack'} <= u.keys() for u in enemies)
         assert 1 == (await act([dict(focus, target=enemies[0]['id'])]))['accepted']
         assert not (await client.call_tool('rw_release')).isError
+        status = await client.call_tool("map-model-room", {"action": "status"})
+        assert "PLAYING" == (status.structuredContent or json.loads(status.content[0].text))["phase"]
         assert (await client.call_tool('rw_observe')).isError
         assert (await client.call_tool('map-model-act', {'orders': []})).isError

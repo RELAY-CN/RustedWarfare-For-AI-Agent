@@ -642,6 +642,21 @@ final class DesktopSession {
         }
     }
 
+    void disconnect() {
+        boolean watching = controlled() && !multiplayer && !engine.bX.B && engine.cb.j();
+        release();
+        if (watching) {
+            // 关闭回放会让引擎恢复普通单机模拟。观众没有可交还的席位，离开前保持暂停，避免自动存档。
+            engine.aq = true;
+            client.submit(new GameCommand.LeaveGame(), response -> {
+                if (response instanceof CommandResult.Rejected rejected) {
+                    Gdx.app.error("RW AI", "退出原版回放失败：" + rejected.getMessage());
+                }
+                return Unit.INSTANCE;
+            });
+        }
+    }
+
     void release() {
         closeVideo();
         if (pendingCapture != null) {
