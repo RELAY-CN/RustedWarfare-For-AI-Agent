@@ -2,12 +2,14 @@
 
 让支持图片输入和 MCP stdio 的模型操作 PC 1.15 单机与多人对局。单机在工具调用之间暂停，联网持续运行，模型通过截图和玩家可见的单位数据决策。顶部显示模拟 tick、操作目的、按键或鼠标坐标、本地时间、UTC 偏移及时区。画面和视频均包含这层提示。
 
+![Surrounded 第 8 波的玩家截图，顶部显示建塔操作、坐标、资金、产出与时区](docs/images/surrounded-wave-8.png)
+
 ## 接入
 
 使用 Windows、PowerShell 7、Python 3.10+、JDK 25 和 Gradle 9.2.1。准备一份完整的原版 1.15 游戏目录副本，包含 `game-lib.jar`、`libs/` 和素材。游戏会在这个目录读写设置与回放。以下命令从本仓根目录执行，libGDX 源码仓与本仓同级。Gradle 从 JitPack 解析 libGDX 的 `buildSrc/src/main/kotlin/BuildDependencies.kt` 固定的 Framework API 修订，实测修订为 `39fed5bdd5`，包含 `91ffd7f` 的遭遇战人数支持。
 
 - [RustedWarfare-Framework-Api](https://github.com/RELAY-CN/RustedWarfare-Framework-Api) 提供插件、业务客户端和 FrameCapture。
-- [RustedWarfare-For-libGDX](https://github.com/RELAY-CN/RustedWarfare-For-libGDX) 使用含全地图导出的 Desktop 和含 `ai-agent` 工厂的 MaterialDesign 插件（提交 `6fcf657` 或包含该修改的版本）。
+- [RustedWarfare-For-libGDX](https://github.com/RELAY-CN/RustedWarfare-For-libGDX) 提供全地图视频导出和 MaterialDesign 插件中的 `ai-agent` 界面。使用包含 `3163648` 的版本，让操作、资金和时钟分行显示。实测版本为 `46dafc7`。
 
 ```powershell
 py -3 -m venv .venv
@@ -43,6 +45,8 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 ```
 
 ## 模型对局与多人联机
+
+**需要回退、复刻、原版回放或视频时**，在单机 `rw_start` 后使用 `rw_observe`、`rw_units`、`rw_act` 和 `rw_advance`。桌面 MCP 默认使用自由视角。要在观察时看到整张地图，可在启动宿主前设置 `$env:JDK_JAVA_OPTIONS = '-Drw.fullMap=true'`。两种视角都保留玩家迷雾，导入像素操作清单时须沿用录制时的视角。导出视频单独按全地图取景。
 
 构建游戏包时使用包含 `91ffd7f` 的 Framework API，以支持九名电脑。地图必须有足够的出生点。单机 `rw_start` 后在 tick 0 调 `map-model-act`，首次传 `orders=[]`、`ticks=0` 即接管本方所有席位并结束时间线记录。之后每次最多提交 512 条指令，可同时推进 0–600 tick。5v5 用 `ai_count=9, allied_ai_count=4, teamed_up=true`，单模型对九名电脑用 `9, 0, true`。
 
@@ -83,7 +87,7 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 | `rw_seek` | 指定 `tick` 和可选 `branch`，从开局重演到目标。旧位置继续操作会生成分支。通过 `branch_ends` 查各分支末端。 |
 | `rw_export` | 保存所有分支及当前游标，默认附带当前路线的原版回放和静音 MP4。只保存清单可设 `replay=false, video=false`。 |
 | `rw_import` | 按 `run_id` 从输出目录载入清单，检查开局与各段状态摘要。复刻时使用相同游戏、地图、设置、模组和窗口尺寸。 |
-| `rw_release` | 归还玩家输入。断线或状态失同步后用 `rw_seek` 恢复内存记录，重启 MCP 后用 `rw_import`。 |
+| `rw_release` | 实局归还玩家输入，只读回放退出到菜单。断线或状态失同步后用 `rw_seek` 恢复内存记录，重启 MCP 后用 `rw_import`。 |
 
 例如，用最新截图中建造者的实际 `screen` 替换下例坐标，再调用 `rw_act`。
 
@@ -93,7 +97,7 @@ Set-Clipboard $env:RW_AGENT_TOKEN
 
 ### 查单位与克制关系
 
-调用 `rw_catalog`，例如查看炮艇机 `gunShip`对坦克的攻击条件。
+调用 `rw_catalog`，例如查看炮艇机 `gunShip` 对坦克的攻击条件。
 
 ```json
 {"query":"gunShip","against":"c_tank","offset":0,"limit":10}
@@ -104,14 +108,14 @@ PC 1.15 中 `gunShip` 价格 800，射程 140。对 `c_tank` 返回 `matchup.can
 - 省略 `query` 遍历全部，`offset` 从 0 开始，每次加本页 `units` 长度，到 `total` 为止。`limit` 默认 10，范围 1–100。实测原版副本共 173 个类型，含内部对象、替代前的类型及不同形态，数量随加载内容变化。`tank.replaced_by` 为 `c_tank`，以战场 `type` 和选中单位 `actions` 确认可生产兵种。
 - `max_hp`、`max_shield`、`max_energy` 和 `armour` 描述防护和能量。使用自定义单位系统的类型还提供 `shield_regen`、`hp_regen`。`rw_units` 另给当前 `hp`、`shield`、`shield_cooldown`、`energy` 和 `ammo`。`speed` 取原生当前值，可能随样本地形或起飞状态变化。
 - `price` 和可选 `streaming_price` 分别列出初始及持续费用，包括 `credits`、`energy`、`hp`、`shield`、`ammo`、自定义资源 `custom` 和游戏显示文本 `text`。`tech`、`build_speed` 和 `requires_resource_pool` 描述科技、建造速率和资源点要求。
-- `weapons` 按原生炮塔索引返回。检查 `can_attack` 及指定目标时的 `can_target`，再看 `damage`、`delay_ticks`、`warmup_ticks`、`range` 和 `min_range`。可读取弹药定义时，`projectile` 含直击、范围伤害、半径、穿甲及护盾、机体和建筑倍率。部分硬编码武器的伤害接口会返回 0，连射、联动炮塔和特殊伤害需结合实战判断。
+- `weapons` 按原生炮塔索引返回。检查 `can_attack` 及指定目标时的 `can_target`，再看 `damage`、`delay_ticks`、`warmup_ticks`、`range` 和 `min_range`。例如 `modularSpider` 可以锁定坦克，实际开火取决于已装武器模块。可读取弹药定义时，`projectile` 含直击、范围伤害、半径、穿甲及护盾、机体和建筑倍率。部分硬编码武器的伤害接口会返回 0，连射、联动炮塔和特殊伤害需结合实战判断。
 
 ### 输出文件
 
 `RW_AGENT_RUNS/<run_id>/` 下的三个文件可单独使用。
 
 - `instructions.json` 记录输入、操作意图、电脑实际命令、时间线分支和检查点。导入上限 64 MiB。跨机器复刻时复制整个编号目录。
-- `game.replay` 使用 PC 原版录制器的文件格式与扩展名，传输上限 23 MiB。`replay_verified` 表示当前宿主重放时的原版校验及记录点摘要是否一致。胜负取自实局。遇到差异请查看 `replay_error`。仅导出回放后可用 `rw_seek` 恢复操作。
+- `game.replay` 使用 PC 原版录制器的文件格式与扩展名，传输上限 23 MiB。`replay_verified` 表示宿主以观众身份播到目标 tick，且原版校验与记录点摘要一致。胜负取自实局。遇到差异请查看 `replay_error`。仅导出回放后，`rw_units(scope="own")` 查询的是观众席位。要继续操作或交还实局，请先用 `rw_seek` 回到导出时的 tick。
 - `game.mp4` 由 libGDX Desktop 重演时按整张地图取景，包含双方单位及顶部操作和时间提示。玩家观测仍受迷雾限制。视频为静音 H.264，默认每 4 tick 一帧（15 fps）。`video_stride` 可取 1–60，`video_bitrate_kbps` 可取 100–20000，默认上限 1500 kbps。实际平均码率随画面变化。单项媒体失败时，结果以 `replay_error` 或 `video_error` 报错并保留另一项成功产物；两项都失败时错误包含 `run_id`，可据此取回指令清单。
 
 小体积分享可调用 `rw_export` 并传入下列参数，每秒采样 5 帧。`desktop/run.ps1` 默认从本仓 `.venv` 定位 FFmpeg，也可以在启动游戏前将 `RW_FFMPEG` 设为支持 `libx264` 的可执行文件路径。
@@ -124,6 +128,8 @@ PC 1.15 中 `gunShip` 价格 800，射程 140。对 `c_tank` 返回 `matchup.can
 
 调用 `rw_export` 并传入 `{"replay":true,"video":false}`，从返回的 `replay` 路径取出 `game.replay`。可改成 `AI-Fire-Bridge.replay` 等便于识别的文件名，保留 `.replay` 后缀。把文件复制到原版游戏安装目录的 `replays/` 下，打开「多人游戏 → Watch Replay」并选择该文件。分享时请确保对方使用相同版本、地图和模组。
 
+原版日志中的命令数包含一条 tick 0 的空命令，让没有操作的短局也能播到录制终点。生存回放的开局存档额外包含 50 个地图外场景对象，其中一个带观众基地标记。这样原版会继续生成波次，并按原有顺序调度单位碰撞。这些对象仅写入回放开局存档，玩家的操作与分支以 `instructions.json` 为准。
+
 ## 验证范围
 
 运行 `.venv/Scripts/python.exe -m pytest -q` 以真实 stdio 子进程和测试宿主核对工具、分支、断线恢复、失步检测、清单、视频采样请求和失败清理。桌面端通过 Framework 取得 `GameClient`、`GameContent` 和 `FrameCapture`，PC 1.15 引擎适配集中在 `desktop/src`。单步检查模拟计数器，暂停绘制时检查 tick 保持一致。
@@ -135,4 +141,13 @@ $env:RW_TEST_PC = '1'
 .venv/Scripts/python.exe -m pytest -q tests/test_pc_catalog.py
 ```
 
-实机通过 MCP 与脚本辅助输入，在 Fire Bridge (2p) 难度 -2 对一名电脑于 tick 188875 取得 `victory`，重新导入得到相同摘要 `ea47056`。Surrounded 测试建塔、回退、分支和第 8 波生存。内置无尽生存按波次和基地状态验收。当前入口面向 PC 单机，联网时拒绝帧控制。独立原版 PC 1.15 客户端已播完 Fire Bridge 与 Surrounded 的短回放。Fire Bridge 样例共 908 tick，原版日志记录 8 条命令，第 608 帧校验一致。Android 和其他模型的自主胜率尚未验证。
+PC 1.15 实机使用 MCP 和脚本辅助输入，以下两局均重新导入清单并在独立原版客户端播完。视频使用 `video_stride=60` 和 `video_bitrate_kbps=300`，按 1280×800 H.264 每秒一帧导出并逐帧解码。
+
+| 地图与难度 | 实局与复刻结果 | 原版回放 | 视频帧数 |
+| --- | --- | --- | --- |
+| Fire Bridge (2p)，-2 | tick 188875 击败一名电脑，`victory`，摘要 `ea47056` | 1154 条命令，192 次校验一致 | 3149 |
+| Surrounded，-2 | tick 24606 到达第 8 波，基地 3760 HP，摘要 `3b889d5` | 196 条命令，32 次校验一致 | 412 |
+
+另用上面的 Surrounded 短提示从新局开始，按截图采矿、建塔、升级和修理。第 8 波时基地剩余 3950/4000 HP，重新导入得到相同的 tick 24606 和摘要 `3fa7799`。独立原版客户端播完 244 条命令，40 次校验一致。内置无尽生存以波次和基地血量验收，此时 `outcome` 为 `playing`。
+
+联网用两个本机客户端实测私房开局、查图鉴、选中指挥中心、生产、释放和重新接管。帧控制仅适用于单机。Android 和其他模型的自主胜率尚未验证。

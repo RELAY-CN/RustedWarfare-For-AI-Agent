@@ -19,15 +19,16 @@ from .timeline import MAX_STEP, ComputerOrder, Segment, Start, State, Teams, Tim
 from .transport import GameConnection, HostError, RequestRejected
 
 INSTRUCTIONS = """
-你通过这组工具以玩家视角操作《铁锈战争》的本地对局。先用 rw_maps 查地图 ID，随后用 rw_start 开局。
+你通过这组工具以玩家视角操作《铁锈战争》。单机先从 rw_maps 复制地图 id，作为 rw_start 的 scenario_id。需要回退、复刻或导出时用 rw_act 和 rw_advance，单机 map-model-act 接管席位会结束时间线记录。
 每次决策先看 rw_observe 返回的 PNG、tick 和 frame_id。点击、拖拽和滚轮使用这张图的左上角像素坐标。
 用 rw_catalog 查全兵种图鉴，query 搜类型或名称，against 填敌军 type 查看双方能否锁定及射程。遇到 replaced_by 查替代类型。按 can_target 筛选可用炮塔，结合护盾、装甲、价格、地形和实际生产动作判断。
 用 rw_units 查询资金、单位坐标、属性和当前命令。选中己方单位后用 scope=selected 查看建造、升级、价格和队列。
-只点击图内的 screen 坐标，结合截图识别菜单按钮。用 rw_act 提交短操作，并在 intent 里说明操作目的。界面变化后先重看画面，再点新出现的按钮。
-左键选择，连续双击可选同类。右键移动或攻击，左键点小地图切换视野。用单位的 order、queued、progress 和资金变化核实命令。游戏在工具之间保持暂停。用 rw_advance 推进生产和战斗，紧急情况多观察，安全时可一次推进较多 tick。
-优先保护初始单位，发展经济和生产，根据地图目标守住波次或击败对方。用 rw_seek 回退试另一条路线。
-每秒 60 tick，每次推进 1 到 600 tick。无尽生存用 rw_units 的 wave 和基地血量判断是否达成目标。以工具回报的 outcome 判断胜负。胜利后导出指令、原版回放和视频。联网对局不提供帧控制。
-联网游玩时先在游戏内加入正在进行的房间，再调用 rw_live_join 接管输入。联网游戏持续按原速度运行，使用 rw_observe、rw_units 和 rw_act 操作，单位可能在两次工具调用之间移动。
+按 screen 坐标点击画面内的单位，按截图识别菜单按钮。用 rw_act 提交短操作，在 intent 里说明目的。单机开局已选中单位但菜单还没出现时，可推进 20 tick 再观察。看见按钮再点击。
+左键选择，连续双击可选同类。右键移动或攻击，左键点小地图切换视野。用单位的 order、queued、progress 和资金变化核实命令。
+优先保护初始单位，发展经济和生产，根据地图目标守住波次或击败对方。无尽生存用 rw_units 的 wave 和基地血量判断是否达成目标。以工具回报的 outcome 判断胜负。
+单机在工具调用之间暂停。每秒 60 tick，用 rw_advance 每次推进 1 到 600 tick，交战时缩短间隔。用 rw_seek 回退试另一条路线。
+单机按需调用 rw_export，核对返回的路径、replay_verified、replay_error 和 video_error。仅导出回放后用 rw_seek 回到实局。跨会话复刻用 rw_import 传入 run_id，核对 digest。结束时用 rw_release 归还操作权或退出只读回放。
+联网进入 PLAYING 后调用 rw_live_join 接管输入。游戏持续按原速度运行，使用 rw_observe、rw_units 和 rw_act 实时操作，目标可能在两次调用之间移动。帧控制和时间线导出仅适用于单机。
 """.strip()
 
 MAX_IMPORT_BYTES = 64 * 1024 * 1024
@@ -269,7 +270,7 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
         ai_count: Annotated[int, Field(ge=1, le=9)] = 1,
         allied_ai_count: Annotated[int, Field(ge=0, le=4)] = 0, teamed_up: bool = True,
     ) -> dict:
-        """按地图出生点开始本地遭遇战，最多配置 9 个 AI 和 4 个玩家盟友。"""
+        """用 rw_maps 返回的地图 ID 开始单机战役、生存或遭遇战。遭遇战最多配置 9 个 AI，其中最多 4 个是玩家盟友。"""
         async with lock:
             if session.multiplayer:
                 raise HostError("请先调用 rw_release，再开始新的本地对局。")
@@ -578,7 +579,7 @@ def create_server(host: GameConnection | None = None, runs: Path | None = None) 
 
     @mcp.tool()
     async def rw_release() -> dict:
-        """归还实体玩家控制。时间线可导出，或用 rw_seek 重新接管。"""
+        """实局归还玩家控制，只读回放退出到菜单。保留的单机时间线可用 rw_seek 重新接管。"""
         async with lock:
             await session.release()
             return {"released": True}
